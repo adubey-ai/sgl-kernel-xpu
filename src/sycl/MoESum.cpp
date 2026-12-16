@@ -4,8 +4,10 @@
 
 #include <sycl/sycl.hpp>
 
+#include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "sgl_kernel_export.h"
 
 template <typename scalar_t, int TOPK>
 struct MoeSumKernel {
@@ -30,7 +32,7 @@ struct MoeSumKernel {
   int hidden_size;
 };
 
-void moe_sum(
+SGL_KERNEL_EXPORT void moe_sum(
     torch::Tensor& input,   // [num_tokens, topk, hidden_size]
     torch::Tensor& output)  // [num_tokens, hidden_size]
 {
@@ -44,9 +46,17 @@ void moe_sum(
   sycl::range<1> local(std::min(hidden_size, 1024));
   auto range = sycl::nd_range<1>(global * local, local);
 
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  // MoE sum: reduce topk copies per output. Memory-bound.
+  const double flops = 0.0;
+  const double bytes = static_cast<double>(input.numel()) * static_cast<double>(input.element_size()) +
+                       static_cast<double>(output.numel()) * static_cast<double>(output.element_size());
+  SGL_KERNEL_PERF_SCOPE("moe_sum", queue, bytes, flops);
+#endif
+
   switch (topk) {
     case 2: {
-      DISPATCH_FLOAT_TYPES(input.scalar_type(), "moe_sum", [&] {
+      AT_DISPATCH_FLOATING_TYPES_V2(input.scalar_type(), "moe_sum", [&] {
         using Kernel = MoeSumKernel<scalar_t, 2>;
         Kernel kernel(output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), hidden_size);
         sycl_kernel_submit(range.get_global_range(), range.get_local_range(), queue, kernel);
@@ -54,7 +64,7 @@ void moe_sum(
       break;
     }
     case 3: {
-      DISPATCH_FLOAT_TYPES(input.scalar_type(), "moe_sum", [&] {
+      AT_DISPATCH_FLOATING_TYPES_V2(input.scalar_type(), "moe_sum", [&] {
         using Kernel = MoeSumKernel<scalar_t, 3>;
         Kernel kernel(output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), hidden_size);
         sycl_kernel_submit(range.get_global_range(), range.get_local_range(), queue, kernel);
@@ -62,7 +72,7 @@ void moe_sum(
       break;
     }
     case 4: {
-      DISPATCH_FLOAT_TYPES(input.scalar_type(), "moe_sum", [&] {
+      AT_DISPATCH_FLOATING_TYPES_V2(input.scalar_type(), "moe_sum", [&] {
         using Kernel = MoeSumKernel<scalar_t, 4>;
         Kernel kernel(output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), hidden_size);
         sycl_kernel_submit(range.get_global_range(), range.get_local_range(), queue, kernel);

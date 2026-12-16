@@ -21,6 +21,7 @@ limitations under the License.
 #include <torch/library.h>
 #include <torch/torch.h>
 
+#include <tuple>
 #include <vector>
 
 #include "sgl_kernel_torch_shim.h"
@@ -42,7 +43,10 @@ limitations under the License.
 /*
  * From flash-attention
  */
-std::vector<at::Tensor> mha_fwd(
+// Defined in the FMHA/MLA SYCL shared libraries (built with -fvisibility=hidden)
+// and called from common_ops; keep them exported with default visibility.
+#pragma GCC visibility push(default)
+std::tuple<at::Tensor, c10::optional<at::Tensor>> mha_fwd(
     const at::Tensor& q,  // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
     const at::Tensor& k,  // (b_k, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k or (num_pages, page_size,
                           // h_k, d) if there is page_table.
@@ -72,10 +76,27 @@ std::vector<at::Tensor> mha_fwd(
     std::optional<at::Tensor>& scheduler_metadata_,  // (b + 1)
     int num_kv_splits,
     std::optional<bool> pack_gqa_,
-    int const sm_margin);
+    int const sm_margin,
+    std::optional<at::Tensor>& out_,
+    bool return_softmax_lse,
+    // Device-resident Inkling logits [total_q, num_heads, extent], matching Q's dtype.
+    // The XPU FMHA path shears this source on the current stream.
+    std::optional<const at::Tensor>& rel_bias_,
+    bool rel_bias_is_sheared,
+    // Optional per-token block id (-1 = none) enabling the bidirectional-block
+    // mask in the prefill path: keys sharing a query's non-negative id are
+    // attended bidirectionally, causal otherwise.
+    std::optional<const at::Tensor>& bidirectional_block_ids_,
+    // Optional fp32 ALiBi slopes [num_heads]; bias = -slope * |i + s_k - s_q - j|.
+    std::optional<const at::Tensor>& alibi_slopes_,
+    // Optional (b,) int32 real lengths of each q / k sequence for non-paged prefill;
+    // cu_seqlens_q / cu_seqlens_k then give only the offsets, so sequences may be padded.
+    std::optional<const at::Tensor>& seqused_q_,
+    std::optional<const at::Tensor>& seqused_k_);
 
 void flash_mla_decode(
     torch::Tensor& out,
+    const std::optional<torch::Tensor>& lse,
     const torch::Tensor& q_nope,
     const torch::Tensor& q_pe,
     const torch::Tensor& kv_c_and_k_pe_cache,
@@ -85,5 +106,57 @@ void flash_mla_decode(
     double sm_scale,
     int64_t num_kv_splits = -1);
 
-int64_t flash_mla_get_workspace_size(
-    int64_t max_seq_len, int64_t num_batches, int64_t num_heads, int64_t page_size, int64_t num_kv_splits = -1);
+int64_t flash_mla_decode_get_workspace_size(
+    int64_t max_seq_len,
+    int64_t num_batches,
+    int64_t num_heads,
+    int64_t page_size,
+    int64_t num_kv_splits = -1,
+    int64_t seq_len_q = 1);
+
+// DeepSeek V4 Sparse MLA decode (dual KV pools + attn_sink)
+void flash_mla_sparse_decode(
+    torch::Tensor& out,
+    torch::Tensor& lse_out,
+    const torch::Tensor& q,
+    const torch::Tensor& k_cache,
+    const torch::Tensor& indices,
+    const std::optional<torch::Tensor>& topk_length,
+    const std::optional<torch::Tensor>& extra_k_cache,
+    const std::optional<torch::Tensor>& extra_indices,
+    const std::optional<torch::Tensor>& extra_topk_length,
+    const std::optional<torch::Tensor>& attn_sink,
+    double sm_scale,
+    int64_t head_dim_v,
+    bool is_fp8_kvcache = false);
+
+void flash_mla_prefill(
+    torch::Tensor& out,
+    const std::optional<torch::Tensor>& lse,  // (total_q, num_heads) fp32; nullopt = skip
+    const torch::Tensor& q_nope,
+    const torch::Tensor& q_pe,
+    const torch::Tensor& kv_c_and_k_pe_cache,
+    const torch::Tensor& cu_seqlens_q,
+    const torch::Tensor& seq_lens,
+    int64_t max_seqlen_q,
+    const torch::Tensor& page_table,
+    torch::Tensor& workspace,
+    double sm_scale,
+    bool causal,
+    int64_t num_kv_splits = -1);
+
+int64_t flash_mla_prefill_get_workspace_size(
+    int64_t max_seq_len, int64_t num_batches, int64_t num_heads = 0, int64_t page_size = 0, int64_t num_kv_splits = -1);
+
+void flash_mla_sparse_prefill(
+    torch::Tensor& out,
+    torch::Tensor& max_logits,
+    torch::Tensor& lse,
+    const torch::Tensor& q,
+    const torch::Tensor& kv,
+    const torch::Tensor& indices,
+    double sm_scale,
+    int64_t head_dim_v,
+    const std::optional<torch::Tensor>& attn_sink = std::nullopt,
+    const std::optional<torch::Tensor>& topk_length = std::nullopt);
+#pragma GCC visibility pop

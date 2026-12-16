@@ -1,25 +1,46 @@
 #include <ATen/ATen.h>
 #include <ATen/core/Array.h>
 
-#include "MemoryAccess.h"
+#include <type_traits>
+
+#include "Utils.h"
 #include "comm/AccumulateType.h"
 #include "comm/Numerics.h"
 
 namespace at::native::xpu {
 
 constexpr int NUM_REDUCE_STAGES = 16;
+// Register-cached rows keep at most this many vectors per work-item; beyond it they spill.
+constexpr int kMaxCachedIters = 8;
 
-#define DECLARE_SYCL_LOCAL_FENCE sycl::access::fence_space::local_space
-#define DECLARE_SYCL_GLOBAL_FENCE sycl::access::fence_space::global_space
-#define DECLARE_SYCL_GLOBAL_AND_LOCAL_FENCE dpcpp_global_and_local_fence = sycl::access::fence_space::global_and_local
+// Workgroup cap for a one-workgroup-per-row norm. A bf16 row of 8192 needs 1024 lanes, so the
+// default cap forces two passes. A 1024-lane workgroup at sub-group size 16 needs 64 hardware
+// threads, a whole Xe-core on Xe2, so one wide pass wins only while every row fits in a single wave;
+// past that it adds a wave. Measured on Arc Pro B60 (20 Xe-cores): -26% device time at 1-20 rows.
+constexpr int kDefaultRowWorkgroupCap = 512;
+constexpr int kWideRowWorkgroupCap = 1024;
+
+// How many kWideRowWorkgroupCap-lane workgroups the device holds at once; 20 on Arc Pro B60.
+inline int wide_rows_per_wave(const DeviceInfo& info) {
+  const int64_t threads_per_core = info.gpu_eu_count_per_subslice * info.gpu_hw_threads_per_eu;
+  const int64_t threads_per_workgroup = kWideRowWorkgroupCap / NUM_REDUCE_STAGES;
+  return static_cast<int>(info.gpu_subslice_count * (threads_per_core / threads_per_workgroup));
+}
+
+inline int max_workgroup_for_row(int device_max_wg, int plane_vecs, int batch, int rows_per_wave) {
+  const bool wide_removes_a_pass = plane_vecs > kDefaultRowWorkgroupCap;
+  const bool fits_one_wave = batch <= rows_per_wave;
+  return std::min(
+      device_max_wg, (wide_removes_a_pass && fits_one_wave) ? kWideRowWorkgroupCap : kDefaultRowWorkgroupCap);
+}
 
 inline std::tuple<int64_t, int64_t> _check_layer_norm_inputs(
     const torch::Tensor& input,
-    IntArrayRef normalized_shape,
+    [[maybe_unused]] IntArrayRef normalized_shape,
     std::optional<torch::Tensor>& weight /* optional */,
     std::optional<torch::Tensor>& bias /* optional */) {
   CHECK_LAST_DIM_CONTIGUOUS(input);
-  TORCH_CHECK(input.dim() == 2 || input.dim() == 3, "input must be a 2D or 3D tensor");
+  TORCH_CHECK(input.dim() == 2 || input.dim() == 3 || input.dim() == 4, "input must be a 2D, 3D, or 4D tensor");
 #define TENSOR_CHECK(T)                          \
   if (T.has_value()) {                           \
     CHECK_LAST_DIM_CONTIGUOUS(T.value());        \
@@ -44,64 +65,6 @@ inline std::tuple<int64_t, int64_t> _check_layer_norm_inputs(
   return std::make_tuple(batch_size, hidden_size);
 }
 
-template <typename accscalar_t, typename reduce_op, typename nd_item_id, typename local_shared>
-static inline void norm_group_reduce(
-    nd_item_id item_id,
-    int sub_group_num,
-    accscalar_t& mean,
-    accscalar_t& rstd,
-    const local_shared& local_mean,
-    const local_shared& local_rstd,
-    reduce_op bin_op) {
-  auto sg = item_id.get_sub_group();
-#pragma unroll
-  for (int i = 1; i < NUM_REDUCE_STAGES; i <<= 1) {
-    mean = bin_op(mean, static_cast<accscalar_t>(sycl::shift_group_left(sg, mean, i)));
-    rstd = bin_op(rstd, static_cast<accscalar_t>(sycl::shift_group_left(sg, rstd, i)));
-  }
-  if (sub_group_num == 1) {
-    mean = sycl::group_broadcast(sg, mean, 0);
-    rstd = sycl::group_broadcast(sg, rstd, 0);
-    return;
-  }
-  uint32_t sg_local_id = sg.get_local_linear_id();
-  uint32_t sg_id = sg.get_group_linear_id();
-
-  int idx = sg_id;
-  if (sg_local_id == 0) {
-    local_mean[sg_id] = mean;
-    local_rstd[sg_id] = rstd;
-  }
-  item_id.barrier(DECLARE_SYCL_LOCAL_FENCE);
-
-  if (idx == 0) {
-    mean = 0;
-    rstd = 0;
-    if (sg_local_id < sub_group_num) {
-      mean = accscalar_t(local_mean[sg_local_id]);
-      rstd = accscalar_t(local_rstd[sg_local_id]);
-    }
-    for (int i = sg_local_id + NUM_REDUCE_STAGES; i < sub_group_num; i += NUM_REDUCE_STAGES) {
-      mean = bin_op(mean, static_cast<accscalar_t>(local_mean[i]));
-      rstd = bin_op(rstd, static_cast<accscalar_t>(local_rstd[i]));
-    }
-#pragma unroll
-    for (int i = 1; i < NUM_REDUCE_STAGES; i <<= 1) {
-      mean = bin_op(mean, static_cast<accscalar_t>(sycl::shift_group_left(sg, mean, i)));
-      rstd = bin_op(rstd, static_cast<accscalar_t>(sycl::shift_group_left(sg, rstd, i)));
-      if (i >= ((sub_group_num + 1) >> 1)) break;
-    }
-
-    if (sg_local_id == 0) {
-      local_mean[0] = mean;
-      local_rstd[0] = rstd;
-    }
-  }
-  item_id.barrier(DECLARE_SYCL_LOCAL_FENCE);
-  mean = local_mean[0];
-  rstd = local_rstd[0];
-}
-
 class NormConfig {
  public:
   NormConfig(
@@ -111,23 +74,32 @@ class NormConfig {
       int element_size_bytes,
       int input_batch_stride,
       int output_batch_stride,
-      int input_inner_size = 1,
-      int input_inner_stride = 0,
-      int output_inner_size = 1,
-      int output_inner_stride = 0)
+      int input_inner0_size = 1,
+      int input_inner0_stride = 0,
+      int output_inner0_size = 1,
+      int output_inner0_stride = 0,
+      int input_inner1_size = 1,
+      int input_inner1_stride = 0,
+      int output_inner1_size = 1,
+      int output_inner1_stride = 0)
       : Batch(Batch),
         Plane(Plane),
         problem_dim(problem_dim),
         element_size_bytes(element_size_bytes),
         input_batch_stride(input_batch_stride),
         output_batch_stride(output_batch_stride),
-        input_inner_size(input_inner_size),
-        input_inner_stride(input_inner_stride),
-        output_inner_size(output_inner_size),
-        output_inner_stride(output_inner_stride) {
+        input_inner0_size(input_inner0_size),
+        input_inner0_stride(input_inner0_stride),
+        output_inner0_size(output_inner0_size),
+        output_inner0_stride(output_inner0_stride),
+        input_inner1_size(input_inner1_size),
+        input_inner1_stride(input_inner1_stride),
+        output_inner1_size(output_inner1_size),
+        output_inner1_stride(output_inner1_stride) {
     semaphores_ptr = nullptr;
     scratchpad_ptr = nullptr;
     sub_group_num_global = 1;
+    update_vec_size = 1;
 
     get_max_vec_size();
     if (problem_dim == 1) {
@@ -136,6 +108,46 @@ class NormConfig {
     } else {
       get_workgroup_size_row();
     }
+  }
+
+  template <
+      typename GetUpdateVecSizeFn,
+      typename = std::enable_if_t<std::is_invocable_r_v<int, GetUpdateVecSizeFn, int, int>>>
+  NormConfig(
+      int Batch,
+      int Plane,
+      int problem_dim,
+      int element_size_bytes,
+      int input_batch_stride,
+      int output_batch_stride,
+      GetUpdateVecSizeFn get_update_vec_size,
+      int input_inner0_size = 1,
+      int input_inner0_stride = 0,
+      int output_inner0_size = 1,
+      int output_inner0_stride = 0,
+      int input_inner1_size = 1,
+      int input_inner1_stride = 0,
+      int output_inner1_size = 1,
+      int output_inner1_stride = 0)
+      : NormConfig(
+            Batch,
+            Plane,
+            problem_dim,
+            element_size_bytes,
+            input_batch_stride,
+            output_batch_stride,
+            input_inner0_size,
+            input_inner0_stride,
+            output_inner0_size,
+            output_inner0_stride,
+            input_inner1_size,
+            input_inner1_stride,
+            output_inner1_size,
+            output_inner1_stride) {
+    workgroup_num = Batch;
+    workgroup_num_foreach = 1;
+    WGPlane = Plane;
+    get_workgroup_size_single_wg_per_row(get_update_vec_size);
   }
 
   int Batch;
@@ -150,18 +162,27 @@ class NormConfig {
   int workgroup_num_foreach;
   int workgroup_size;
   int sub_group_num;
+  int update_vec_size;
 
   int input_batch_stride;
   int output_batch_stride;
-  // Inner-stride support for non-flattenable 3D tensors.  For a tensor viewed
-  // as (outer, inner, plane), the flattened row index r is split as
-  // (r / inner_size) for the outer index and (r % inner_size) for the inner
-  // index.  For 2D or flattenable 3D tensors, inner_size is 1 so the inner
-  // term collapses to zero.
-  int input_inner_size;
-  int input_inner_stride;
-  int output_inner_size;
-  int output_inner_stride;
+  // Inner-stride support for non-flattenable 3D/4D tensors.  A tensor viewed
+  // as (outer, inner0, inner1, plane) has its flattened row index r split as
+  //   outer  = r / (inner0_size * inner1_size)
+  //   inner0 = (r % (inner0_size * inner1_size)) / inner1_size
+  //   inner1 = r % inner1_size
+  // For 2D, flattenable 3D, or 4D tensors whose leading dim folds away,
+  // inner1_size is 1 so the inner1 term collapses to zero (and inner0_size is
+  // 1 too when fully flattenable).  inner1 is only non-trivial for 4D tensors
+  // whose leading dim is independent of the rest (e.g. a batched QKV slice).
+  int input_inner0_size;
+  int input_inner0_stride;
+  int output_inner0_size;
+  int output_inner0_stride;
+  int input_inner1_size;
+  int input_inner1_stride;
+  int output_inner1_size;
+  int output_inner1_stride;
   int* semaphores_ptr;
   void* scratchpad_ptr;
   int sub_group_num_global;
@@ -180,9 +201,66 @@ class NormConfig {
     }
   }
 
+  // Launch config for contiguous inputs with one workgroup per row. Produces the same geometry as
+  // get_workgroup_size_single_wg_per_row, without its per-call device-property queries.
+  struct FastRowTag {};
+  NormConfig(FastRowTag, int Batch_, int Plane_, int element_size_bytes_, int vec, int batch_stride)
+      : Batch(Batch_),
+        Plane(Plane_),
+        WGPlane(Plane_),
+        problem_dim(1),
+        element_size_bytes(element_size_bytes_),
+        max_vec_size(vec),
+        block_row(0),
+        workgroup_num(Batch_),
+        workgroup_num_foreach(1),
+        update_vec_size(vec),
+        input_batch_stride(batch_stride),
+        output_batch_stride(batch_stride),
+        input_inner0_size(1),
+        input_inner0_stride(0),
+        output_inner0_size(1),
+        output_inner0_stride(0),
+        input_inner1_size(1),
+        input_inner1_stride(0),
+        output_inner1_size(1),
+        output_inner1_stride(0),
+        semaphores_ptr(nullptr),
+        scratchpad_ptr(nullptr),
+        sub_group_num_global(1) {
+    const DeviceId dev_id = current_device_id();
+    const auto& info = get_device_info(dev_id);
+    const int device_max_wg = static_cast<int>(info.max_work_group_size);
+    const int total_resource =
+        static_cast<int>(info.max_work_items_per_tile) / static_cast<int>(info.max_sub_group_size) * NUM_REDUCE_STAGES;
+
+    const int plane_vecs = (Plane_ + vec - 1) / vec;
+    const int max_wg = max_workgroup_for_row(device_max_wg, plane_vecs, Batch_, wide_rows_per_wave(info));
+    workgroup_size = (plane_vecs + NUM_REDUCE_STAGES - 1) / NUM_REDUCE_STAGES * NUM_REDUCE_STAGES;
+    workgroup_size = std::min(workgroup_size, max_wg);
+
+    workgroup_size = occupancy_limited_workgroup(workgroup_size, WGPlane, vec, Batch_, total_resource, kMaxCachedIters);
+    sub_group_num = workgroup_size / NUM_REDUCE_STAGES;
+  }
+
+  // Reduce WG size to improve occupancy: only when the device cannot concurrently
+  // hold half the batch at the current WG size. Floor at 4 subgroups (64
+  // work-items) to maintain adequate per-row reduction throughput — below
+  // this each WG has too few SIMD threads to utilize XVEs effectively.
+  static int occupancy_limited_workgroup(
+      int workgroup_size, int wg_plane, int vec_size, int batch, int total_resource, int max_cached_iters) {
+    int iters = (wg_plane + workgroup_size * vec_size - 1) / (workgroup_size * vec_size);
+    while ((iters << 1) <= max_cached_iters && (total_resource / workgroup_size) < (batch >> 1) &&
+           (workgroup_size >> 1) >= NUM_REDUCE_STAGES * 4) {
+      workgroup_size = workgroup_size >> 1;
+      iters = (wg_plane + workgroup_size * vec_size - 1) / (workgroup_size * vec_size);
+    }
+    return std::max(workgroup_size, NUM_REDUCE_STAGES);
+  }
+
   void get_max_vec_size() {
-    auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-    int total_resource = dpcppMaxWorkItemsPerTile(dev_id);
+    auto dev_id = current_device_id();
+    int total_resource = device_max_work_items_per_tile(dev_id);
 
     constexpr int float4_size = sizeof(float) * 4;
     max_vec_size = float4_size / element_size_bytes;
@@ -191,18 +269,27 @@ class NormConfig {
     }
   }
 
+  int get_stride_aligned_vec_size(int vec_size) const {
+    while (vec_size > 1 && (input_batch_stride % vec_size != 0 || output_batch_stride % vec_size != 0 ||
+                            input_inner0_stride % vec_size != 0 || output_inner0_stride % vec_size != 0 ||
+                            input_inner1_stride % vec_size != 0 || output_inner1_stride % vec_size != 0)) {
+      vec_size = vec_size >> 1;
+    }
+    return vec_size;
+  }
+
   // get resource size for Reduce problem [Batch, Plane]
   // the reduce is performed on Plane dimension
   void get_workgroup_size() {
-    auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-    int max_workgroup_size = dpcppMaxWorkGroupSize(dev_id);
+    auto dev_id = current_device_id();
+    int max_workgroup_size = device_max_work_group_size(dev_id);
     if constexpr (NUM_REDUCE_STAGES == 16) {
       // WA for BMG. The actual max work group size on BMG is 512 (64 HW thread
       // * 16 SIMD per SS), which conflicts with 1024 returned from SYCL
       // runtime.
       max_workgroup_size = std::min(max_workgroup_size, 512);
     }
-    int total_resource = dpcppMaxWorkItemsPerTile(dev_id);
+    int total_resource = device_max_work_items_per_tile(dev_id);
     workgroup_num = total_resource / max_workgroup_size;
     int max_workgroup_num_foreach = 1;
     workgroup_size = max_workgroup_size;
@@ -232,9 +319,9 @@ class NormConfig {
 
   void get_workgroup_size_row() {
     // enlarge the occupancy, compute the least workgroup_num
-    auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-    int max_workgroup_size = dpcppMaxWorkGroupSize(dev_id);
-    int total_resource = dpcppMaxWorkItemsPerTile(dev_id);
+    auto dev_id = current_device_id();
+    int max_workgroup_size = device_max_work_group_size(dev_id);
+    int total_resource = device_max_work_items_per_tile(dev_id);
     workgroup_num = total_resource / max_workgroup_size;
 
     int max_block_row = max_workgroup_size / NUM_REDUCE_STAGES;
@@ -245,7 +332,7 @@ class NormConfig {
     workgroup_size = max_workgroup_size / block_row;
 
     // maximize the vec_size
-    size_t problem_size = Plane;
+    [[maybe_unused]] size_t problem_size = Plane;
     constexpr int float4_size = sizeof(float) * 4;
     max_vec_size = float4_size / element_size_bytes;
     while ((max_vec_size >> 1) * workgroup_num * workgroup_size >= Plane && (max_vec_size >> 1) >= 1) {
@@ -264,95 +351,64 @@ class NormConfig {
 
     workgroup_num = (Plane + workgroup_size * max_vec_size - 1) / (workgroup_size * max_vec_size);
   }
+
+  // Configure workgroup sizing where each workgroup processes one full row
+  // (workgroup_num = Batch, workgroup_num_foreach = 1).
+  // Strategy:
+  //   - Small Batch: use max WG size for highest per-row parallelism (low iters).
+  //   - Large Batch: reduce WG size to improve WG occupancy, subject
+  //     to keeping iters within max_cached_iters to avoid register spills.
+  //   - If reduce size is too large (iters > max_cached_iters at max WG), the
+  //     caller should fallback to a non-cached (reload) implementation.
+  //   - The vec_size policy is provided by callback to keep per-kernel
+  //     alignment rules close to the corresponding forward functor.
+  template <typename GetUpdateVecSizeFn>
+  void
+  get_workgroup_size_single_wg_per_row(GetUpdateVecSizeFn get_update_vec_size, int max_cached_iters = kMaxCachedIters) {
+    constexpr int float4_size = sizeof(float) * 4;
+    max_vec_size = float4_size / element_size_bytes;
+    update_vec_size = get_update_vec_size(WGPlane, max_vec_size);
+    update_vec_size = get_stride_aligned_vec_size(update_vec_size);
+    while (update_vec_size > 1 && (Plane / update_vec_size) < NUM_REDUCE_STAGES) {
+      update_vec_size = update_vec_size >> 1;
+    }
+
+    const auto& info = get_device_info(current_device_id());
+    int total_resource =
+        static_cast<int>(info.max_work_items_per_tile) / static_cast<int>(info.max_sub_group_size) * NUM_REDUCE_STAGES;
+
+    // Start with the smallest WG that covers all vector lanes, capped at max. The cap depends on the
+    // row width and the batch, so plane_vecs has to be known first -- see max_workgroup_for_row.
+    int plane_vecs = (Plane + update_vec_size - 1) / update_vec_size;
+    const int max_wg_size =
+        max_workgroup_for_row(static_cast<int>(info.max_work_group_size), plane_vecs, Batch, wide_rows_per_wave(info));
+    workgroup_size = (plane_vecs + NUM_REDUCE_STAGES - 1) / NUM_REDUCE_STAGES * NUM_REDUCE_STAGES;
+    workgroup_size = std::min(workgroup_size, max_wg_size);
+
+    workgroup_size =
+        occupancy_limited_workgroup(workgroup_size, WGPlane, update_vec_size, Batch, total_resource, max_cached_iters);
+    sub_group_num = workgroup_size / NUM_REDUCE_STAGES;
+  }
 };
 
-template <typename scalar_t, typename weight_t, bool one_moment = false, typename mean_t = float>
-class NormForward {
- public:
-  using accscalar_t = acc_type<scalar_t>;
-  NormForward() = delete;
-  NormForward(
-      scalar_t* X_data,
-      scalar_t* Y_data,
-      mean_t* mean_data,
-      mean_t* var_data,
-      weight_t* gamma_data,
-      weight_t* beta_data,
-      accscalar_t eps)
-      : X_data(X_data),
-        Y_data(Y_data),
-        mean_data(mean_data),
-        var_data(var_data),
-        gamma_data(gamma_data),
-        beta_data(beta_data),
-        eps(eps) {}
+// Launch params for the contiguous fast path. Every inner size/stride is a compile-time constant,
+// so compute_row_offset folds its integer div/mod (Xe has no hardware divide) to row * batch_stride.
+struct NormFastParams {
+  int Plane;
+  int workgroup_size;
+  int input_batch_stride;
+  int output_batch_stride;
 
-  int get_rowwise_reduce_vec_size(int Plane, int vec_size) {
-    vec_size = std::min(
-        vec_size, can_vectorize_up_to<scalar_t>(dpcppGetDeviceIdOfCurrentQueue(), reinterpret_cast<char*>(X_data)));
-
-    while (Plane % vec_size != 0) {
-      vec_size = vec_size >> 1;
-    }
-    return vec_size;
-  }
-
-  int get_update_vec_size(int Plane, int vec_size) {
-    vec_size = get_min_vec_size(vec_size, X_data, Y_data, gamma_data, beta_data);
-
-    while (Plane % vec_size != 0) {
-      vec_size = vec_size >> 1;
-    }
-    return vec_size;
-  }
-
-  int get_eltwise_update_vec_size(int vec_size) {
-    vec_size = std::min(
-        vec_size, can_vectorize_up_to<scalar_t>(dpcppGetDeviceIdOfCurrentQueue(), reinterpret_cast<char*>(X_data)));
-    vec_size = std::min(
-        vec_size, can_vectorize_up_to<scalar_t>(dpcppGetDeviceIdOfCurrentQueue(), reinterpret_cast<char*>(Y_data)));
-    return vec_size;
-  }
-
-  template <int vec_size, typename vec_t, typename weight_vec_t, typename index_t, typename nd_item_id>
-  void reduce_combine(nd_item_id item_id, const NormConfig& cfg, accscalar_t& sum1, accscalar_t& sum2) const {
-    auto group_id = item_id.get_group(0);
-    auto group_id_foreach = item_id.get_group(1);
-    auto local_id = item_id.get_local_id(2);
-    index_t group_offset = group_id * cfg.Plane;
-
-    for (index_t j = local_id * vec_size; j < cfg.WGPlane; j += cfg.workgroup_size * vec_size) {
-      index_t plane_offset = group_id_foreach * cfg.WGPlane + j;
-      if (plane_offset < cfg.Plane) {
-        vec_t value = *(reinterpret_cast<vec_t*>(X_data + group_offset + plane_offset));
-        for (int v = 0; v < vec_size; ++v) {
-          sum1 += static_cast<accscalar_t>(value[v]);
-          sum2 += static_cast<accscalar_t>(value[v]) * static_cast<accscalar_t>(value[v]);
-        }
-      }
-    }
-  }
-
-  template <typename nd_item_id>
-  void reduce_project(nd_item_id item_id, accscalar_t sum1, accscalar_t sum2, const NormConfig& cfg) const {
-    auto group_id = item_id.get_group(0);
-    accscalar_t scale = static_cast<accscalar_t>(cfg.Plane);
-    sum2 = (sum2 - sum1 * sum1 / scale) / scale;
-    sum1 = sum1 / scale;
-    mean_data[group_id] = static_cast<mean_t>(sum1);
-    var_data[group_id] =
-        static_cast<mean_t>(Numerics<accscalar_t>::rsqrt(sum2 < 0 ? 0 : sum2 + static_cast<accscalar_t>(eps)));
-  }
-
- public:
-  scalar_t* X_data;
-  scalar_t* Y_data;
-  mean_t* mean_data;
-  mean_t* var_data;
-  weight_t* gamma_data;
-  weight_t* beta_data;
-  accscalar_t eps;
+  static constexpr int input_inner0_size = 1;
+  static constexpr int input_inner0_stride = 0;
+  static constexpr int output_inner0_size = 1;
+  static constexpr int output_inner0_stride = 0;
+  static constexpr int input_inner1_size = 1;
+  static constexpr int input_inner1_stride = 0;
+  static constexpr int output_inner1_size = 1;
+  static constexpr int output_inner1_stride = 0;
 };
+static_assert(sizeof(NormFastParams) == 4 * sizeof(int), "only the four live ints should be stored");
 
 bool canUse32BitIndexMath(const at::Tensor& t, int64_t max_elem) {
   int64_t elements = t.numel();

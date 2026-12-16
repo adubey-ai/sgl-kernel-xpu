@@ -1,7 +1,40 @@
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
+
+
+def build_bidirectional_block_ids(
+    seq_lens: Sequence[int],
+    block_spans: Sequence[Sequence[Tuple[int, int]]],
+    device,
+) -> Optional[torch.Tensor]:
+    """Build the per-token ``bidirectional_block_ids`` for ``flash_attn_with_kvcache``.
+
+    Tokens inside a span share a unique block id (attended bidirectionally in
+    prefill); every other token is ``-1`` (causal). Ids are concatenated over the
+    sequences in token order (matching a ragged ``total_q`` layout).
+
+    seq_lens: per-sequence token counts.
+    block_spans: per-sequence list of ``(begin, end)`` inclusive, sequence-relative.
+    Returns an int32 tensor of length ``sum(seq_lens)``, or ``None`` when there
+    are no spans (so callers can skip the mask entirely).
+    """
+    if len(seq_lens) != len(block_spans):
+        raise ValueError("seq_lens and block_spans must have the same length")
+    per_seq = []
+    next_id = 0
+    for length, spans in zip(seq_lens, block_spans):
+        ids = torch.full((length,), -1, dtype=torch.int32, device=device)
+        for begin, end in spans:
+            if not (0 <= begin <= end < length):
+                raise ValueError(
+                    f"block span ({begin}, {end}) out of range for sequence length {length}"
+                )
+            ids[begin : end + 1] = next_id
+            next_id += 1
+        per_seq.append(ids)
+    return torch.cat(per_seq) if next_id > 0 else None
 
 
 def is_fa3_supported(device=None) -> bool:
@@ -132,6 +165,13 @@ def flash_attn_with_kvcache(
     pack_gqa=None,  # Can be tuned for speed
     sm_margin=0,  # Can be tuned if some SMs are used for communication
     return_softmax_lse=False,
+    out=None,
+    rel_bias=None,
+    rel_bias_is_sheared=False,
+    bidirectional_block_ids=None,  # Optional per-token block id (-1 = none): keys sharing a
+    # query's non-negative id attend bidirectionally, causal otherwise. Prefill
+    # only; pair with causal=False.
+    alibi_slopes=None,
 ):
     """
     If k and v are not None, k_cache and v_cache will be updated *inplace* with the new values from
@@ -211,10 +251,30 @@ def flash_attn_with_kvcache(
            to automatically determine the number of splits.
            Don't change this unless you know what you are doing.
         return_softmax_lse: bool. Whether to return the logsumexp of the attention scores.
+            Supported alongside causal and local (sliding-window) masking. Not supported
+            with sink logits (``sinks``), an fp8 KV cache, or relative attention
+            (``rel_bias``) -- no LSE kernel instantiation exists for those; requesting
+            it there raises a ``RuntimeError``.
+        out [optional]: a preallocated output buffer. When provided, the native
+            operator writes into and returns this buffer; otherwise it allocates
+            the output tensor.
+        rel_bias [optional]: device-resident Inkling relative logits with shape
+            ``(total_q, nheads, extent)``. The kernel shears this source on the
+            current XPU stream for its fixed 256x32 relative-attention tiles. Its
+            dtype must match ``q`` and it must be contiguous.
+            Supported for paged KV attention with head dimension 128, and with
+            head dimension 512 for single-token decode.
+        rel_bias_is_sheared: decode-only fast path for a producer that already
+            emits the sheared relative-bias surface. The surface's final
+            dimension must be the decode padded width (a multiple of page size);
+            this avoids the compatibility shear dispatch.
+        alibi_slopes [optional]: fp32 ``(nheads,)``. Adds ``-slope * |i + seqlen_k - seqlen_q - j|``
+            to the scores. Supported for paged KV attention with head dimension 128.
 
     Return:
-        out: (batch_size, seqlen, nheads, headdim).
-        softmax_lse [optional, if return_softmax_lse=True]: (batch_size, nheads, seqlen). The
+        out: (total_q, nheads, headdim_v), where total_q = batch_size * seqlen (non-varlen)
+            or the sum of actual sequence lengths (varlen).
+        softmax_lse [optional, if return_softmax_lse=True]: (nheads, total_q). The
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
@@ -229,6 +289,49 @@ def flash_attn_with_kvcache(
             (k_cache.shape[0],), cache_seqlens, dtype=torch.int32, device=k_cache.device
         )
         cache_seqlens = maybe_contiguous(cache_seqlens)
+
+    # The paged decode kernel has no page_size == 1 variant (only 64/128), so
+    # gather the scattered per-token cache slots into a dense ragged buffer and
+    # dispatch to the non-paged varlen kernel instead.
+    if page_table is not None and k_cache.shape[1] == 1:
+        # The non-paged varlen kernel this dispatches to does not carry the block
+        # mask; reject here rather than silently drop it (needs page_size > 1).
+        if bidirectional_block_ids is not None:
+            raise NotImplementedError(
+                "bidirectional_block_ids (bidirectional-block mask) requires page_size > 1"
+            )
+        if alibi_slopes is not None:
+            raise NotImplementedError("alibi_slopes requires page_size > 1")
+        return _flash_attn_with_kvcache_page_size_1(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k=k,
+            v=v,
+            qv=qv,
+            rotary_cos=rotary_cos,
+            rotary_sin=rotary_sin,
+            cache_seqlens=cache_seqlens,
+            cache_batch_idx=cache_batch_idx,
+            cache_leftpad=cache_leftpad,
+            page_table=page_table,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k_new=cu_seqlens_k_new,
+            max_seqlen_q=max_seqlen_q,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            softmax_scale=softmax_scale,
+            sinks=sinks,
+            causal=causal,
+            window_size=window_size,
+            softcap=softcap,
+            num_splits=num_splits,
+            pack_gqa=pack_gqa,
+            sm_margin=sm_margin,
+            return_softmax_lse=return_softmax_lse,
+            out=out,
+        )
 
     q, k_cache, k, v = [maybe_contiguous(x) for x in (q, k_cache, k, v)]
     v_cache = (
@@ -245,7 +348,7 @@ def flash_attn_with_kvcache(
     rotary_cos, rotary_sin = [maybe_contiguous(x) for x in (rotary_cos, rotary_sin)]
     rotary_seqlens = maybe_contiguous(rotary_seqlens)
 
-    if cu_seqlens_q == None:  # !is_varlen_q
+    if cu_seqlens_q is None:  # !is_varlen_q
         cu_seqlens_q = torch.arange(
             0, q.size(0) + 1, dtype=torch.int, device=q.device
         ) * q.size(1)
@@ -254,7 +357,8 @@ def flash_attn_with_kvcache(
     if cache_seqlens is not None:
         assert cache_seqlens.size(0) + 1 == cu_seqlens_q.size(0)
         cu_seqlens_k = cache_seqlens
-    out, softmax_lse, *rest = torch.ops.sgl_kernel.fwd.default(
+
+    out, softmax_lse = torch.ops.sgl_kernel.fwd.default(
         q,
         k_cache,
         v_cache,
@@ -262,7 +366,7 @@ def flash_attn_with_kvcache(
         cu_seqlens_q,
         cu_seqlens_k,
         max_seqlen_q,
-        1,
+        max_seqlen_k,
         page_table,
         cache_batch_idx,
         cache_leftpad,
@@ -283,8 +387,123 @@ def flash_attn_with_kvcache(
         num_splits,
         pack_gqa,
         sm_margin,
+        out,
+        return_softmax_lse,
+        rel_bias,
+        rel_bias_is_sheared,
+        bidirectional_block_ids,
+        alibi_slopes,
     )
-    return (out, softmax_lse, *rest) if return_softmax_lse else out
+    return (out, softmax_lse) if return_softmax_lse else out
+
+
+def _flash_attn_with_kvcache_page_size_1(
+    q,
+    k_cache,
+    v_cache,
+    k,
+    v,
+    qv,
+    rotary_cos,
+    rotary_sin,
+    cache_seqlens,
+    cache_batch_idx,
+    cache_leftpad,
+    page_table,
+    cu_seqlens_q,
+    cu_seqlens_k_new,
+    max_seqlen_q,
+    q_descale,
+    k_descale,
+    v_descale,
+    softmax_scale,
+    sinks,
+    causal,
+    window_size,
+    softcap,
+    num_splits,
+    pack_gqa,
+    sm_margin,
+    return_softmax_lse,
+    out,
+):
+    """page_size == 1 workaround: gather per-token cache slots into a dense
+    ragged buffer (in ``cu_seqlens_k`` order) and run the non-paged varlen
+    kernel, since the paged kernel only supports page_size in {64, 128}.
+    """
+    assert k is None and v is None, (
+        "flash_attn_with_kvcache page_size=1 workaround does not support "
+        "appending new k/v to the cache"
+    )
+    assert (
+        rotary_cos is None and rotary_sin is None
+    ), "flash_attn_with_kvcache page_size=1 workaround does not support rotary embedding"
+    assert (
+        cache_leftpad is None
+    ), "flash_attn_with_kvcache page_size=1 workaround does not support cache_leftpad"
+    assert (
+        cu_seqlens_k_new is None
+    ), "flash_attn_with_kvcache page_size=1 workaround does not support cu_seqlens_k_new"
+    assert (
+        cache_seqlens is not None
+    ), "cache_seqlens is required for page_size=1 workaround"
+
+    if cache_batch_idx is not None:
+        page_table = page_table.index_select(0, cache_batch_idx.long())
+
+    num_blocks, _, nheads_k, head_dim = k_cache.shape
+    head_dim_v = v_cache.shape[-1]
+    k_flat = k_cache.reshape(num_blocks, nheads_k, head_dim)
+    v_flat = v_cache.reshape(num_blocks, nheads_k, head_dim_v)
+
+    if cu_seqlens_q is None:  # !is_varlen_q
+        cu_seqlens_q = torch.arange(
+            0, q.size(0) + 1, dtype=torch.int32, device=q.device
+        ) * q.size(1)
+        max_seqlen_q = q.size(1)
+        q = q.reshape(-1, q.size(-2), q.size(-1)).contiguous()
+
+    seqlens = cache_seqlens.long()
+    num_slots = page_table.shape[1]
+    # page_table packs the valid (occupied) slots first per row, so masking
+    # by cache_seqlens and flattening yields slots in cu_seqlens_k order.
+    valid = torch.arange(num_slots, device=page_table.device).unsqueeze(
+        0
+    ) < seqlens.unsqueeze(1)
+    flat_slots = page_table.long()[valid]
+    k_ragged = k_flat.index_select(0, flat_slots).contiguous()
+    v_ragged = v_flat.index_select(0, flat_slots).contiguous()
+
+    cu_seqlens_k = torch.nn.functional.pad(
+        torch.cumsum(cache_seqlens, dim=0, dtype=torch.int32), (1, 0)
+    )
+    max_seqlen_k = int(seqlens.max().item()) if seqlens.numel() > 0 else 0
+
+    result = flash_attn_varlen_func(
+        q,
+        k_ragged,
+        v_ragged,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale=softmax_scale,
+        sinks=sinks,
+        causal=causal,
+        qv=qv,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        window_size=window_size,
+        softcap=softcap,
+        num_splits=num_splits,
+        pack_gqa=pack_gqa,
+        sm_margin=sm_margin,
+        return_softmax_lse=return_softmax_lse,
+        out=out,
+    )
+    out, softmax_lse = result if return_softmax_lse else (result, None)
+    return (out, softmax_lse) if return_softmax_lse else out
 
 
 def flash_attn_varlen_func(
@@ -306,10 +525,11 @@ def flash_attn_varlen_func(
     v_descale=None,
     window_size=(-1, -1),
     softcap=0.0,
-    num_splits=1,
+    num_splits=0,
     pack_gqa=None,
     sm_margin=0,
     return_softmax_lse=False,
+    out=None,
 ):
     if not is_fa3_supported():
         raise NotImplementedError(
@@ -320,14 +540,14 @@ def flash_attn_varlen_func(
         softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (
             -0.5
         )
-    if cu_seqlens_q == None:  # !is_varlen_q
+    if cu_seqlens_q is None:  # !is_varlen_q
         cu_seqlens_q = torch.arange(
             0, q.size(0) + 1, dtype=torch.int, device=q.device
         ) * q.size(1)
         max_seqlen_q = q.size(1)
         q = q.view(-1, q.size(-2), q.size(-1)).contiguous()
 
-    out, softmax_lse, *rest = torch.ops.sgl_kernel.fwd.default(
+    out, softmax_lse = torch.ops.sgl_kernel.fwd.default(
         q,
         k,
         v,
@@ -356,6 +576,11 @@ def flash_attn_varlen_func(
         num_splits,
         pack_gqa,
         sm_margin,
+        out,
+        return_softmax_lse,
+        # Xe20 non-paged only; Xe35 raises if either is set.
+        seqused_q=seqused_q,
+        seqused_k=seqused_k,
     )
 
-    return (out, softmax_lse, *rest) if return_softmax_lse else out
+    return (out, softmax_lse) if return_softmax_lse else out

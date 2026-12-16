@@ -4,9 +4,10 @@
 
 #include <sycl/sycl.hpp>
 
-#include "MemoryAccess.h"
+#include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "sgl_kernel_export.h"
 
 template <typename T, int VEC = 1>
 struct moe_sum_reduce_impl_sycl_k {
@@ -80,8 +81,8 @@ void moe_sum_reduce_impl(at::Tensor& input_tensor, at::Tensor& output_tensor, do
   constexpr int VEC = 1;
   using Kernel = moe_sum_reduce_impl_sycl_k<T, VEC>;
 
-  auto dev_id = dpcppGetDeviceIdOfCurrentQueue();
-  uint32_t max_wg_size = dpcppMaxWorkGroupSize(dev_id);
+  auto dev_id = current_device_id();
+  uint32_t max_wg_size = device_max_work_group_size(dev_id);
   uint32_t max_wg_dims = static_cast<uint32_t>(sycl::min(max_wg_size, hidden_dim));
 
   sycl::range<1> global_range{token_num * max_wg_size};
@@ -103,7 +104,7 @@ void moe_sum_reduce_impl(at::Tensor& input_tensor, at::Tensor& output_tensor, do
   return;
 }
 
-void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling_factor) {
+SGL_KERNEL_EXPORT void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling_factor) {
   TORCH_CHECK(input.dim() == 3, "input must be a 3D tensor like [token_num, topk_num, hidden_dim]");
   TORCH_CHECK(output.dim() == 2, "output must be [token_num, hidden_dim]");
   TORCH_CHECK(input.size(0) == output.size(0), "token dim mismatch");
@@ -112,8 +113,20 @@ void moe_sum_reduce(at::Tensor& input, at::Tensor& output, double routed_scaling
   TORCH_CHECK(input.is_contiguous(), "expect input to be contiguous");
   TORCH_CHECK(output.is_contiguous(), "expect output to be contiguous");
 
-  SYCL_DISPATCH_FLOATING_TYPES_AND2(
-      at::ScalarType::BFloat16, at::ScalarType::Half, input.scalar_type(), "moe_sum_reduce_impl", [&]() {
-        moe_sum_reduce_impl<scalar_t>(input, output, routed_scaling_factor);
-      });
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  const int64_t token_num = input.size(0);
+  const int64_t topk_num = input.size(1);
+  const int64_t hidden_dim = input.size(2);
+  // Sum-reduce: (topk-1) adds + 1 mul per output element.
+  const double flops =
+      static_cast<double>(token_num) * static_cast<double>(hidden_dim) * (static_cast<double>(topk_num) - 1.0 + 1.0);
+  const double bytes = static_cast<double>(input.numel()) * static_cast<double>(input.element_size()) +
+                       static_cast<double>(output.numel()) * static_cast<double>(output.element_size());
+  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
+  SGL_KERNEL_PERF_SCOPE("moe_sum_reduce", profiling_queue, bytes, flops);
+#endif
+
+  SYCL_DISPATCH_FLOATING_TYPES_V3(input.scalar_type(), "moe_sum_reduce_impl", [&]() {
+    moe_sum_reduce_impl<scalar_t>(input, output, routed_scaling_factor);
+  });
 }

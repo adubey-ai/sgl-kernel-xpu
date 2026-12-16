@@ -3,43 +3,54 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
-import utils
-from einops import rearrange, repeat
-from scipy.linalg import hadamard
 from sgl_kernel import hadamard_transform
 
-device = utils.get_device()
+
+def _fwht(x: torch.Tensor) -> torch.Tensor:
+    """Unnormalized Walsh-Hadamard transform over the last dim (Sylvester order).
+
+    O(n log n) butterfly; avoids materializing the n x n matrix (4 GiB at 32768).
+    """
+    n = x.shape[-1]
+    h = 1
+    while h < n:
+        x = x.reshape(-1, n // (2 * h), 2, h)
+        x = torch.stack((x[:, :, 0] + x[:, :, 1], x[:, :, 0] - x[:, :, 1]), dim=2)
+        h *= 2
+    return x.reshape(-1, n)
 
 
-def hadamard_transform_ref(x, scale=1.0):
-    """
-    x: (..., dim)
-    out: (..., dim)
-    """
-    if hadamard is None:
-        raise ImportError("Please install scipy")
+def _ref_torch_impl(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    # min log_dim of 3 matches the kernel, which always pads up to dim >= 8.
     x_shape = x.shape
     dim = x.shape[-1]
     x = x.reshape(-1, dim)
-    log_dim = math.ceil(math.log2(dim))
-    dim_padded = 2**log_dim
+    log_dim = max(3, math.ceil(math.log2(max(dim, 1))))
+    dim_padded = 1 << log_dim
     if dim != dim_padded:
         x = F.pad(x, (0, dim_padded - dim))
-    out = F.linear(
-        x,
-        torch.tensor(hadamard(dim_padded, dtype=float), dtype=x.dtype, device=x.device),
-    )
-    out = out * scale
-    return out[..., :dim].reshape(*x_shape)
+    out = (_fwht(x.float()) * scale).to(x.dtype)
+    if dim_padded != dim:
+        out = out[:, :dim]
+    return out.reshape(x_shape)
+
+
+def _setup_inputs(bs: int, dim: int, dtype: torch.dtype) -> torch.Tensor:
+    torch.manual_seed(0)
+    stream = torch.xpu.Stream()
+    torch.xpu.set_stream(stream)
+    return torch.randn(bs, dim, device="xpu", dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "dim",
-    [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 137, 1024, 2048, 4096, 8192, 16384, 32768],
+    [1, 2, 4, 8, 16, 32, 36, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768],
 )
-def test_fast_hadamard_transform(dim, dtype):
-    device = device
+@torch.inference_mode()
+def test_hadamard_transform(dim: int, dtype: torch.dtype) -> None:
+    if not torch.xpu.is_available():
+        pytest.skip("XPU is required for SYCL hadamard accuracy comparison")
 
     if dtype == torch.float32:
         rtol, atol = 3e-4, 3e-3
@@ -48,32 +59,20 @@ def test_fast_hadamard_transform(dim, dtype):
     else:  # float16
         rtol, atol = 3e-3, 5e-3
 
-    torch.random.manual_seed(0)
     batch_size = 15
-
-    x = torch.randn(batch_size, dim, device=device, dtype=dtype)
-    x_ref = x.detach().clone().to(torch.float32)
-    x_pt = x.detach().clone()
+    x = _setup_inputs(batch_size, dim, dtype)
 
     scale = 1 / math.sqrt(dim)
 
-    out = hadamard_transform(x, scale=scale)
-    out_ref = hadamard_transform_ref(x_ref, scale=scale)
-    out_pt = hadamard_transform_ref(x_pt, scale=scale)
+    out_sycl = hadamard_transform(x, scale=scale)
+    out_ref = _ref_torch_impl(x, scale=scale)
 
     torch.testing.assert_close(
-        out_pt.float(),
-        out_ref,
+        out_sycl.float(),
+        out_ref.float(),
         rtol=rtol,
         atol=atol,
-        msg="Reference implementations mismatch",
-    )
-    torch.testing.assert_close(
-        out.float(),
-        out_ref,
-        rtol=rtol,
-        atol=atol,
-        msg="fast_hadamard_transform output mismatch",
+        msg="SYCL hadamard output mismatch vs torch reference",
     )
 
 

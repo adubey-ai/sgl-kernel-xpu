@@ -1,0 +1,580 @@
+from itertools import product
+
+import pandas as pd
+import torch
+import triton
+from sgl_kernel import (
+    fast_topk_transform_fused,
+    fast_topk_transform_ragged_fused,
+    fast_topk_v2,
+    topk_transform,
+    topk_transform_paged,
+    topk_transform_ragged,
+)
+
+# Sweep configuration (skip bs=1 per request).
+batch_size_range = [132, 256, 4096]
+topk_range = [512, 2048]
+fused_topk_range = [2048]
+seq_len_range = [2048, 4096, 16384, 65536]
+has_row_starts_range = [True, False]
+transform_topk_range = [512, 1024]
+transform_seq_len_range = [4096, 16384, 65536]
+page_size_range = [64, 256]
+ragged_topk_range = [512, 1024, 2048]
+
+
+def build_configs(
+    batch_size_range=batch_size_range,
+    topk_range=topk_range,
+    fused_topk_range=fused_topk_range,
+    seq_len_range=seq_len_range,
+    transform_topk_range=transform_topk_range,
+    transform_seq_len_range=transform_seq_len_range,
+    page_size_range=page_size_range,
+    ragged_topk_range=ragged_topk_range,
+):
+    topk_configs = [
+        (bs, topk, seq_len, has_row_starts)
+        for bs, topk, seq_len, has_row_starts in product(
+            batch_size_range, topk_range, seq_len_range, has_row_starts_range
+        )
+    ]
+    fused_configs = [
+        (bs, k, seq_len, mode)
+        for bs, k, seq_len, mode in product(
+            batch_size_range,
+            fused_topk_range,
+            seq_len_range,
+            ["extend", "decode", "target_verify"],
+        )
+    ]
+    topk_transform_configs = [
+        (bs, topk, seq_len, page_size)
+        for bs, topk, seq_len, page_size in product(
+            batch_size_range,
+            transform_topk_range,
+            transform_seq_len_range,
+            page_size_range,
+        )
+    ]
+    topk_transform_ragged_configs = [
+        (bs, topk, seq_len, has_row_starts)
+        for bs, topk, seq_len, has_row_starts in product(
+            batch_size_range,
+            ragged_topk_range,
+            seq_len_range,
+            has_row_starts_range,
+        )
+    ]
+    topk_transform_ragged_fused_configs = [
+        (bs, topk, seq_len, has_row_starts)
+        for bs, topk, seq_len, has_row_starts in product(
+            batch_size_range, fused_topk_range, seq_len_range, has_row_starts_range
+        )
+    ]
+
+    return (
+        topk_configs,
+        fused_configs,
+        topk_transform_configs,
+        topk_transform_ragged_configs,
+        topk_transform_ragged_fused_configs,
+    )
+
+
+(
+    topk_configs,
+    fused_configs,
+    topk_transform_configs,
+    topk_transform_ragged_configs,
+    topk_transform_ragged_fused_configs,
+) = build_configs()
+
+all_results = []
+
+
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=["bs", "topk", "seq_len", "has_row_starts"],
+        x_vals=topk_configs,
+        line_arg="provider",
+        line_vals=["sgl_kernel"],
+        line_names=["SGL Kernel"],
+        styles=[("blue", "-")],
+        ylabel="Time (ms)",
+        plot_name="fast-topk-v2-performance",
+        args={},
+    )
+)
+def benchmark_fast_topk_v2(bs, topk, seq_len, has_row_starts, provider):
+    print(
+        f"benchmark fast_topk_v2 {provider} bs={bs} topk={topk} seq_len={seq_len} "
+        f"has_row_starts={has_row_starts}"
+    )
+    torch.xpu.manual_seed_all(42)
+
+    score = torch.randn(
+        bs,
+        seq_len + (2048 if has_row_starts else 0),
+        dtype=torch.float32,
+        device="xpu",
+    )
+    lengths = torch.full((bs,), seq_len, dtype=torch.int32, device="xpu")
+    if has_row_starts:
+        row_starts = torch.randint(0, 2048, (bs,), dtype=torch.int32, device="xpu")
+    else:
+        row_starts = None
+
+    fn = lambda: fast_topk_v2(score, lengths, topk, row_starts=row_starts)
+
+    # Warmup
+    for _ in range(5):
+        fn()
+    torch.xpu.synchronize()
+
+    quantiles = [0.5, 0.25, 0.75]
+    ms, _, _ = triton.testing.do_bench(fn, quantiles=quantiles, return_mode="median")
+
+    torch.xpu.empty_cache()
+
+    total_bytes = score.numel() * score.element_size()
+    bandwidth_gb_s = total_bytes / (ms / 1e3) / 1e9
+
+    all_results.append(
+        {
+            "op": "fast_topk_v2",
+            "bs": bs,
+            "topk": topk,
+            "seq_len": seq_len,
+            "has_row_starts": has_row_starts,
+            "provider": provider,
+            "bandwidth_gb_s": bandwidth_gb_s,
+            "ms": ms,
+        }
+    )
+    return ms
+
+
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=["bs", "k", "seq_len", "mode"],
+        x_vals=fused_configs,
+        line_arg="provider",
+        line_vals=["sgl_kernel"],
+        line_names=["SGL Kernel"],
+        styles=[("blue", "-")],
+        ylabel="Time (ms)",
+        plot_name="fast-topk-transform-fused-performance",
+        args={},
+    )
+)
+def benchmark_fast_topk_transform_fused(bs, k, seq_len, mode, provider):
+    print(
+        f"benchmark fast_topk_transform_fused {provider} bs={bs} k={k} "
+        f"seq_len={seq_len} mode={mode}"
+    )
+    torch.xpu.manual_seed_all(42)
+
+    if mode == "decode":
+        step = 1
+    else:
+        step = 4 if bs % 4 == 0 else 1
+    num_tokens = bs
+    bs_eff = bs // step
+
+    if mode == "extend":
+        row_starts = torch.randint(0, 2048, (bs_eff,), dtype=torch.int32, device="xpu")
+    else:
+        row_starts = None
+
+    score = torch.randn(
+        bs_eff,
+        seq_len + (2048 if row_starts is not None else 0),
+        dtype=torch.float32,
+        device="xpu",
+    )
+    lengths = torch.full((bs_eff,), seq_len, dtype=torch.int32, device="xpu")
+    cu_seqlens_q = torch.arange(
+        0, num_tokens + 1, step=step, dtype=torch.int32, device="xpu"
+    )
+    src_page_table = torch.arange(0, seq_len, dtype=torch.int32, device="xpu")
+    src_page_table = src_page_table.unsqueeze(0).expand(bs_eff, -1).contiguous()
+
+    fn = lambda: fast_topk_transform_fused(
+        score=score,
+        lengths=lengths,
+        page_table_size_1=src_page_table,
+        cu_seqlens_q=cu_seqlens_q,
+        topk=k,
+        row_starts=row_starts,
+    )
+
+    for _ in range(5):
+        fn()
+    torch.xpu.synchronize()
+
+    quantiles = [0.5, 0.25, 0.75]
+    ms, _, _ = triton.testing.do_bench(fn, quantiles=quantiles, return_mode="median")
+
+    torch.xpu.empty_cache()
+
+    total_bytes = score.numel() * score.element_size()
+    bandwidth_gb_s = total_bytes / (ms / 1e3) / 1e9
+
+    all_results.append(
+        {
+            "op": "fast_topk_transform_fused",
+            "bs": bs,
+            "k": k,
+            "seq_len": seq_len,
+            "mode": mode,
+            "provider": provider,
+            "bandwidth_gb_s": bandwidth_gb_s,
+            "ms": ms,
+        }
+    )
+    return ms
+
+
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=["bs", "k", "seq_len", "has_row_starts"],
+        x_vals=topk_transform_ragged_fused_configs,
+        line_arg="provider",
+        line_vals=["sgl_kernel"],
+        line_names=["SGL Kernel"],
+        styles=[("blue", "-")],
+        ylabel="Time (ms)",
+        plot_name="fast-topk-transform-ragged-fused-performance",
+        args={},
+    )
+)
+def benchmark_fast_topk_transform_ragged_fused(
+    bs, k, seq_len, has_row_starts, provider
+):
+    print(
+        f"benchmark fast_topk_transform_ragged_fused {provider} bs={bs} k={k} "
+        f"seq_len={seq_len} has_row_starts={has_row_starts}"
+    )
+    torch.xpu.manual_seed_all(42)
+
+    score = torch.randn(
+        bs,
+        seq_len + (2048 if has_row_starts else 0),
+        dtype=torch.float32,
+        device="xpu",
+    )
+    if has_row_starts:
+        row_starts = torch.randint(0, 2048, (bs,), dtype=torch.int32, device="xpu")
+    else:
+        row_starts = None
+    lengths = torch.full((bs,), seq_len, dtype=torch.int32, device="xpu")
+    topk_indices_offset = torch.randint(0, 1024, (bs,), dtype=torch.int32, device="xpu")
+
+    fn = lambda: fast_topk_transform_ragged_fused(
+        score=score,
+        lengths=lengths,
+        topk_indices_offset=topk_indices_offset,
+        topk=k,
+        row_starts=row_starts,
+    )
+
+    for _ in range(5):
+        fn()
+    torch.xpu.synchronize()
+
+    quantiles = [0.5, 0.25, 0.75]
+    ms, _, _ = triton.testing.do_bench(fn, quantiles=quantiles, return_mode="median")
+
+    torch.xpu.empty_cache()
+
+    total_bytes = score.numel() * score.element_size()
+    bandwidth_gb_s = total_bytes / (ms / 1e3) / 1e9
+
+    all_results.append(
+        {
+            "op": "fast_topk_transform_ragged_fused",
+            "bs": bs,
+            "k": k,
+            "seq_len": seq_len,
+            "has_row_starts": has_row_starts,
+            "provider": provider,
+            "bandwidth_gb_s": bandwidth_gb_s,
+            "ms": ms,
+        }
+    )
+    return ms
+
+
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=["bs", "topk", "seq_len", "page_size"],
+        x_vals=topk_transform_configs,
+        line_arg="provider",
+        line_vals=["sgl_kernel"],
+        line_names=["SGL Kernel"],
+        styles=[("blue", "-")],
+        ylabel="Time (ms)",
+        plot_name="topk-transform-performance",
+        args={},
+    )
+)
+def benchmark_topk_transform(bs, topk, seq_len, page_size, provider):
+    print(
+        f"benchmark topk_transform {provider} bs={bs} topk={topk} "
+        f"seq_len={seq_len} page_size={page_size}"
+    )
+    torch.xpu.manual_seed_all(42)
+
+    score = torch.randn(bs, seq_len, dtype=torch.float32, device="xpu")
+    lengths = torch.full((bs,), seq_len, dtype=torch.int32, device="xpu")
+    num_pages = (seq_len + page_size - 1) // page_size
+    page_table = (
+        torch.arange(0, num_pages, dtype=torch.int32, device="xpu")
+        .unsqueeze(0)
+        .expand(bs, -1)
+        .contiguous()
+    )
+    out_page = torch.full((bs, topk), -1, dtype=torch.int32, device="xpu")
+
+    fn = lambda: topk_transform(score, lengths, page_table, out_page, page_size, None)
+
+    for _ in range(5):
+        fn()
+    torch.xpu.synchronize()
+
+    quantiles = [0.5, 0.25, 0.75]
+    ms, _, _ = triton.testing.do_bench(fn, quantiles=quantiles, return_mode="median")
+
+    torch.xpu.empty_cache()
+
+    total_bytes = score.numel() * score.element_size()
+    bandwidth_gb_s = total_bytes / (ms / 1e3) / 1e9
+
+    all_results.append(
+        {
+            "op": "topk_transform",
+            "bs": bs,
+            "topk": topk,
+            "seq_len": seq_len,
+            "page_size": page_size,
+            "provider": provider,
+            "bandwidth_gb_s": bandwidth_gb_s,
+            "ms": ms,
+        }
+    )
+    return ms
+
+
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=["bs", "topk", "seq_len", "page_size"],
+        x_vals=topk_transform_configs,
+        line_arg="provider",
+        line_vals=["sgl_kernel"],
+        line_names=["SGL Kernel"],
+        styles=[("blue", "-")],
+        ylabel="Time (ms)",
+        plot_name="topk-transform-paged-performance",
+        args={},
+    )
+)
+def benchmark_topk_transform_paged(bs, topk, seq_len, page_size, provider):
+    print(
+        f"benchmark topk_transform_paged {provider} bs={bs} topk={topk} "
+        f"seq_len={seq_len} page_size={page_size}"
+    )
+    torch.xpu.manual_seed_all(42)
+
+    score = torch.randn(bs, seq_len, dtype=torch.float32, device="xpu")
+    lengths = torch.full((bs,), seq_len, dtype=torch.int32, device="xpu")
+    num_pages = (seq_len + page_size - 1) // page_size
+    page_table = (
+        torch.arange(0, num_pages, dtype=torch.int32, device="xpu")
+        .unsqueeze(0)
+        .expand(bs, -1)
+        .contiguous()
+    )
+    out_page = torch.full((bs, topk), -1, dtype=torch.int32, device="xpu")
+    metadata = torch.empty((0,), dtype=torch.int32, device="cpu")
+
+    fn = lambda: topk_transform_paged(
+        score, lengths, page_table, out_page, page_size, metadata
+    )
+
+    for _ in range(5):
+        fn()
+    torch.xpu.synchronize()
+
+    quantiles = [0.5, 0.25, 0.75]
+    ms, _, _ = triton.testing.do_bench(fn, quantiles=quantiles, return_mode="median")
+
+    torch.xpu.empty_cache()
+
+    total_bytes = score.numel() * score.element_size()
+    bandwidth_gb_s = total_bytes / (ms / 1e3) / 1e9
+
+    all_results.append(
+        {
+            "op": "topk_transform_paged",
+            "bs": bs,
+            "topk": topk,
+            "seq_len": seq_len,
+            "page_size": page_size,
+            "provider": provider,
+            "bandwidth_gb_s": bandwidth_gb_s,
+            "ms": ms,
+        }
+    )
+    return ms
+
+
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=["bs", "topk", "seq_len", "has_row_starts"],
+        x_vals=topk_transform_ragged_configs,
+        line_arg="provider",
+        line_vals=["sgl_kernel"],
+        line_names=["SGL Kernel"],
+        styles=[("blue", "-")],
+        ylabel="Time (ms)",
+        plot_name="topk-transform-ragged-performance",
+        args={},
+    )
+)
+def benchmark_topk_transform_ragged(bs, topk, seq_len, has_row_starts, provider):
+    print(
+        f"benchmark topk_transform_ragged {provider} bs={bs} topk={topk} "
+        f"seq_len={seq_len} has_row_starts={has_row_starts}"
+    )
+    torch.xpu.manual_seed_all(42)
+
+    score = torch.randn(
+        bs,
+        seq_len + (2048 if has_row_starts else 0),
+        dtype=torch.float32,
+        device="xpu",
+    )
+    if has_row_starts:
+        row_starts = torch.randint(0, 2048, (bs,), dtype=torch.int32, device="xpu")
+    else:
+        row_starts = None
+    lengths = torch.full((bs,), seq_len, dtype=torch.int32, device="xpu")
+    out_offsets = torch.randint(0, 1024, (bs,), dtype=torch.int32, device="xpu")
+    out_indices = torch.full((bs, topk), -1, dtype=torch.int32, device="xpu")
+
+    fn = lambda: topk_transform_ragged(
+        score, lengths, out_indices, out_offsets, row_starts
+    )
+
+    for _ in range(5):
+        fn()
+    torch.xpu.synchronize()
+
+    quantiles = [0.5, 0.25, 0.75]
+    ms, _, _ = triton.testing.do_bench(fn, quantiles=quantiles, return_mode="median")
+
+    torch.xpu.empty_cache()
+
+    total_bytes = score.numel() * score.element_size()
+    bandwidth_gb_s = total_bytes / (ms / 1e3) / 1e9
+
+    all_results.append(
+        {
+            "op": "topk_transform_ragged",
+            "bs": bs,
+            "topk": topk,
+            "seq_len": seq_len,
+            "has_row_starts": has_row_starts,
+            "provider": provider,
+            "bandwidth_gb_s": bandwidth_gb_s,
+            "ms": ms,
+        }
+    )
+    return ms
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--batch-sizes", nargs="+", type=int, default=batch_size_range)
+    parser.add_argument(
+        "--topks",
+        nargs="+",
+        type=int,
+        default=topk_range,
+        help="topk range for fast_topk ops",
+    )
+    parser.add_argument(
+        "--fused-topks",
+        nargs="+",
+        type=int,
+        default=fused_topk_range,
+        help="topk range for fast_fused_topk ops",
+    )
+    parser.add_argument(
+        "--seq-lens",
+        nargs="+",
+        type=int,
+        default=seq_len_range,
+        help="seq_len for fast_topk and ragged ops",
+    )
+    parser.add_argument(
+        "--transform-topks",
+        nargs="+",
+        type=int,
+        default=transform_topk_range,
+        help="topk for topk_transform(_paged)",
+    )
+    parser.add_argument(
+        "--transform-seq-lens",
+        nargs="+",
+        type=int,
+        default=transform_seq_len_range,
+        help="seq_len for topk_transform(_paged)",
+    )
+    parser.add_argument("--page-sizes", nargs="+", type=int, default=page_size_range)
+    parser.add_argument(
+        "--ragged-topks",
+        nargs="+",
+        type=int,
+        default=ragged_topk_range,
+        help="topk for topk_transform_ragged",
+    )
+    args = parser.parse_args()
+    cfgs, fused_cfgs, transform_cfgs, ragged_cfgs, transform_ragged_fused_cfgs = (
+        build_configs(
+            args.batch_sizes,
+            args.topks,
+            args.fused_topks,
+            args.seq_lens,
+            args.transform_topks,
+            args.transform_seq_lens,
+            args.page_sizes,
+            args.ragged_topks,
+        )
+    )
+    benchmark_fast_topk_v2.benchmarks.x_vals = cfgs
+    benchmark_fast_topk_transform_fused.benchmarks.x_vals = fused_cfgs
+    benchmark_fast_topk_transform_ragged_fused.benchmarks.x_vals = (
+        transform_ragged_fused_cfgs
+    )
+    benchmark_topk_transform.benchmarks.x_vals = transform_cfgs
+    benchmark_topk_transform_paged.benchmarks.x_vals = transform_cfgs
+    benchmark_topk_transform_ragged.benchmarks.x_vals = ragged_cfgs
+
+    benchmark_fast_topk_v2.run(print_data=False)
+    benchmark_fast_topk_transform_fused.run(print_data=False)
+    benchmark_fast_topk_transform_ragged_fused.run(print_data=False)
+    benchmark_topk_transform.run(print_data=False)
+    benchmark_topk_transform_paged.run(print_data=False)
+    benchmark_topk_transform_ragged.run(print_data=False)
+    print("Benchmark finished!")
+
+    df = pd.DataFrame(all_results)
+    for op, sub in df.groupby("op", sort=False):
+        sub = sub.dropna(axis=1, how="all").reset_index(drop=True)
+        print(f"\n### {op}\n")
+        print(sub.to_markdown(index=False))

@@ -6,26 +6,10 @@
 #include <optional>
 #include <sycl/sycl.hpp>
 
-#include "MemoryAccess.h"
+#include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
-
-//----------------- set element type options --------------------//
-
-template <typename T>
-struct ToSyclElementType {
-  using type = T;
-};
-
-template <>
-struct ToSyclElementType<at::Half> {
-  using type = sycl::half;
-};
-
-template <>
-struct ToSyclElementType<at::BFloat16> {
-  using type = sycl::ext::oneapi::bfloat16;
-};
+#include "sgl_kernel_export.h"
 
 //----------------- radix traits for bit-pattern transformation --------------------//
 
@@ -99,7 +83,10 @@ struct TopKRenormProbsSingleCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
   static constexpr uint32_t kWgSize = 1024;
   static constexpr uint32_t kRadix = Traits::kRadix;
   static constexpr uint32_t kNumRounds = Traits::kNumRounds;
-  static constexpr uint32_t kNumSubGroups = kWgSize / 32;
+  static constexpr uint32_t kSubGroupSize = 32;
+  static constexpr uint32_t kNumSubGroups = kWgSize / kSubGroupSize;
+  // The final sum reduces one partial per lane of a single sub-group.
+  static_assert(kNumSubGroups == kSubGroupSize);
 
   const DType* probs;
   DType* renorm_probs;
@@ -115,7 +102,7 @@ struct TopKRenormProbsSingleCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
   void sycl_ker_config_convention(sycl::handler& cgh) {
     subgroup_hist_ = sycl::local_accessor<uint32_t, 1>(sycl::range<1>(kNumSubGroups * kRadix), cgh);
     scalars_ = sycl::local_accessor<uint32_t, 1>(sycl::range<1>(2), cgh);
-    block_sum_ = sycl::local_accessor<float, 1>(sycl::range<1>(1), cgh);
+    block_sum_ = sycl::local_accessor<float, 1>(sycl::range<1>(kNumSubGroups), cgh);
   }
 
   TopKRenormProbsSingleCTA(
@@ -132,7 +119,7 @@ struct TopKRenormProbsSingleCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
         batch_size(batch_size),
         vocab_size(vocab_size) {}
 
-  [[sycl::reqd_sub_group_size(32)]]
+  [[sycl::reqd_sub_group_size(kSubGroupSize)]]
   void operator()(sycl::nd_item<1> item) const {
     const uint32_t row_idx = item.get_group(0);
     if (row_idx >= static_cast<uint32_t>(batch_size)) return;
@@ -212,9 +199,6 @@ struct TopKRenormProbsSingleCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
 
     const float pivot = static_cast<float>(Traits::from_ordered(static_cast<OrderedType>(scalars_[0])));
 
-    if (tid == 0) block_sum_[0] = 0.0f;
-    item.barrier(sycl::access::fence_space::local_space);
-
     constexpr uint32_t kVecSize = 4;
     using vec_in = vec_t<DType, kVecSize>;
     const uint32_t num_vec_elems = vocab_u32 / kVecSize;
@@ -237,18 +221,14 @@ struct TopKRenormProbsSingleCTA : public __SYCL_KER_CONFIG_CONVENTION__ {
       thread_sum += sycl::select(0.0f, val, val >= pivot);
     }
 
-    float warp_sum = sycl::reduce_over_group(sg, thread_sum, sycl::plus<float>());
-    if (sg_lid == 0) {
-      sycl::atomic_ref<
-          float,
-          sycl::memory_order::relaxed,
-          sycl::memory_scope::work_group,
-          sycl::access::address_space::local_space>(block_sum_[0])
-          .fetch_add(warp_sum);
-    }
+    // Sum the per-sub-group partials in a fixed order so the result is bit-reproducible;
+    // every sub-group reduces the same slots and gets the same total.
+    const float warp_sum = sycl::reduce_over_group(sg, thread_sum, sycl::plus<float>());
+    if (sg_lid == 0) block_sum_[sg_id] = warp_sum;
     item.barrier(sycl::access::fence_space::local_space);
+    const float block_sum = sycl::reduce_over_group(sg, block_sum_[sg_lid], sycl::plus<float>());
 
-    const float inv_sum = (block_sum_[0] > 0.0f) ? (1.0f / block_sum_[0]) : 0.0f;
+    const float inv_sum = (block_sum > 0.0f) ? (1.0f / block_sum) : 0.0f;
 
     using vec_out = vec_t<DType, kVecSize>;
     for (uint32_t i = tid; i < num_vec_elems; i += kWgSize) {
@@ -282,7 +262,7 @@ void launch_single_cta_kernel(
     int batch_size,
     int vocab_size,
     sycl::queue& queue) {
-  using KernelDType = typename ToSyclElementType<TensorDType>::type;
+  using KernelDType = sycl_type_t<TensorDType>;
 
   const KernelDType* probs_ptr = reinterpret_cast<const KernelDType*>(probs.data_ptr<TensorDType>());
   auto* renorm_probs_ptr = reinterpret_cast<KernelDType*>(renorm_probs.data_ptr<TensorDType>());
@@ -296,27 +276,19 @@ void launch_single_cta_kernel(
   sycl_kernel_submit(global_size, local_size, queue, kernel);
 }
 
-void top_k_renorm_probs(
+SGL_KERNEL_EXPORT void top_k_renorm_probs(
     const at::Tensor& probs,
     at::Tensor& renorm_probs,
     const std::optional<at::Tensor>& maybe_top_k_arr,
     int64_t top_k_val) {
-  CHECK_INPUT(probs);
-  CHECK_INPUT(renorm_probs);
-  TORCH_CHECK(probs.dim() == 2, "probs must be a 2D tensor [batch_size, vocab_size]");
-  TORCH_CHECK(renorm_probs.dim() == 2, "renorm_probs must be a 2D tensor [batch_size, vocab_size]");
-  TORCH_CHECK(probs.sizes() == renorm_probs.sizes(), "Input tensors must have the same shape");
-  TORCH_CHECK(probs.scalar_type() == renorm_probs.scalar_type(), "Input tensors must have the same dtype");
-  TORCH_CHECK(
-      probs.scalar_type() == torch::kFloat32 || probs.scalar_type() == torch::kHalf ||
-          probs.scalar_type() == torch::kBFloat16,
-      "Input tensors must be float32, float16, or bfloat16");
+  CHECK_INPUT(2, probs);
+  CHECK_DTYPES(probs, at::kFloat, at::kHalf, at::kBFloat16);
+  CHECK_INPUT(2, probs.scalar_type(), renorm_probs);
+  CHECK_SAME_SHAPE(probs, renorm_probs);
 
   if (maybe_top_k_arr.has_value()) {
-    CHECK_INPUT((*maybe_top_k_arr));
-    TORCH_CHECK(maybe_top_k_arr->dim() == 1, "maybe_top_k_arr must be a 1D tensor [batch_size]");
+    CHECK_INPUT(1, at::kLong, (*maybe_top_k_arr));
     TORCH_CHECK(maybe_top_k_arr->size(0) == probs.size(0), "maybe_top_k_arr size must match batch_size");
-    TORCH_CHECK(maybe_top_k_arr->scalar_type() == torch::kInt64, "maybe_top_k_arr must be int64");
   } else {
     TORCH_CHECK(top_k_val > 0, "top_k_val must be positive");
   }
@@ -328,16 +300,15 @@ void top_k_renorm_probs(
 
   const int64_t* maybe_top_k_ptr = maybe_top_k_arr.has_value() ? maybe_top_k_arr->data_ptr<int64_t>() : nullptr;
 
-  auto dtype = probs.scalar_type();
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  const double flops = 0.0;
+  const double bytes = static_cast<double>(probs.numel()) * static_cast<double>(probs.element_size()) +
+                       static_cast<double>(renorm_probs.numel()) * static_cast<double>(renorm_probs.element_size());
+  SGL_KERNEL_PERF_SCOPE("top_k_renorm_probs", queue, bytes, flops);
+#endif
 
-  if (dtype == torch::kFloat32) {
-    launch_single_cta_kernel<float>(
+  AT_DISPATCH_FLOATING_TYPES_V2(probs.scalar_type(), "top_k_renorm_probs", [&] {
+    launch_single_cta_kernel<scalar_t>(
         probs, renorm_probs, maybe_top_k_ptr, static_cast<int>(top_k_val), batch_size, vocab_size, queue);
-  } else if (dtype == torch::kHalf) {
-    launch_single_cta_kernel<at::Half>(
-        probs, renorm_probs, maybe_top_k_ptr, static_cast<int>(top_k_val), batch_size, vocab_size, queue);
-  } else if (dtype == torch::kBFloat16) {
-    launch_single_cta_kernel<at::BFloat16>(
-        probs, renorm_probs, maybe_top_k_ptr, static_cast<int>(top_k_val), batch_size, vocab_size, queue);
-  }
+  });
 }

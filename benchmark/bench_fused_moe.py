@@ -128,6 +128,24 @@ shape_configs = [
         "dtype": torch.bfloat16,
         "block_shape": None,
     },
+    # K=3072, N=3072 (L3 aliasing shape)
+    {
+        "num_experts": 8,
+        "topk": 2,
+        "hidden_size": 3072,
+        "shard_intermediate_size": 6144,
+        "dtype": torch.bfloat16,
+        "block_shape": None,
+    },
+    # K=7168, N=3072 (DeepSeek V4 style, L3 aliasing)
+    {
+        "num_experts": 8,
+        "topk": 2,
+        "hidden_size": 7168,
+        "shard_intermediate_size": 6144,
+        "dtype": torch.bfloat16,
+        "block_shape": None,
+    },
 ]
 
 shape_configs_gelu = [
@@ -173,14 +191,31 @@ def _cfg_vals(d):
 shape_values = [_cfg_vals(d) for d in shape_configs]
 bs = [1, 128, 512, 1024, 2048, 4096, 8192]
 with_bias = [False, True]
-configs = [(k, *v, b, "silu") for k, v, b in product(bs, shape_values, with_bias)]
 shape_values_gelu = [_cfg_vals(d) for d in shape_configs_gelu]
-configs += [(k, *v, b, "gelu") for k, v, b in product(bs, shape_values_gelu, with_bias)]
 shape_values_swiglu_gpt_oss = [_cfg_vals(d) for d in shape_configs_swiglu_gpt_oss]
-configs += [
-    (k, *v, b, "silu")
-    for k, v, b in product(bs, shape_values_swiglu_gpt_oss, with_bias)
-]
+SHAPE_GROUPS = ["silu", "gelu", "swiglu_gpt_oss"]
+
+
+def build_configs(bs=bs, with_bias=with_bias, groups=SHAPE_GROUPS):
+    configs = []
+    if "silu" in groups:
+        configs += [
+            (k, *v, b, "silu") for k, v, b in product(bs, shape_values, with_bias)
+        ]
+    if "gelu" in groups:
+        configs += [
+            (k, *v, b, "gelu") for k, v, b in product(bs, shape_values_gelu, with_bias)
+        ]
+    if "swiglu_gpt_oss" in groups:
+        configs += [
+            (k, *v, b, "silu")
+            for k, v, b in product(bs, shape_values_swiglu_gpt_oss, with_bias)
+        ]
+    return configs
+
+
+configs = build_configs()
+
 all_results = []
 
 
@@ -323,6 +358,10 @@ def fused_moe_sglang_api(
     gemm1_alpha=None,
     gemm1_limit=None,
     routed_scaling_factor=None,
+    use_fp8_w8a8=False,
+    w1_scale=None,
+    w2_scale=None,
+    block_shape=None,
 ):
     num_tokens = x.shape[0]
     topk_weights = torch.empty(num_tokens, topk, dtype=torch.float32, device=x.device)
@@ -347,6 +386,10 @@ def fused_moe_sglang_api(
             gemm1_alpha=gemm1_alpha,
             gemm1_limit=gemm1_limit,
             routed_scaling_factor=routed_scaling_factor,
+            use_fp8_w8a8=use_fp8_w8a8,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            block_shape=block_shape,
         ),
         topk_indices,
     )
@@ -404,12 +447,30 @@ def benchmark(
     )
     torch.set_default_device("xpu")
     torch.xpu.manual_seed_all(0)
+    # Release cached blocks from the previous config so this one starts on
+    # an unfragmented allocator. Without this, large sweep tails OOM on
+    # shared CI runners that did not fully reset between jobs.
+    torch.xpu.empty_cache()
+
+    def _needs_ld_padding(dim):
+        bp = dim * 2
+        v, n = bp, 0
+        while v % 2 == 0:
+            v >>= 1
+            n += 1
+        return n >= 11 and v >= 3
+
+    def _make_weight(E, N, K, dtype):
+        if _needs_ld_padding(K):
+            PAD = 32
+            buf = torch.empty(E, N, K + PAD, dtype=dtype)
+            buf.normal_()
+            return buf[:, :, :K]
+        return torch.randn(E, N, K, dtype=dtype)
 
     x = torch.randn(num_tokens, hidden_size, dtype=dtype)
-    w1 = torch.randn(num_experts, shard_intermediate_size, hidden_size, dtype=dtype)
-    w2 = torch.randn(
-        num_experts, hidden_size, shard_intermediate_size // 2, dtype=dtype
-    )
+    w1 = _make_weight(num_experts, shard_intermediate_size, hidden_size, dtype)
+    w2 = _make_weight(num_experts, hidden_size, shard_intermediate_size // 2, dtype)
     b1, b2 = None, None
     if with_bias:
         b1 = torch.randn(w1.shape[:2], dtype=dtype)
@@ -470,8 +531,7 @@ def benchmark(
             hidden_size * shard_intermediate_size
             + hidden_size * shard_intermediate_size // 2
         )
-        * torch.finfo(dtype).bits
-        // 8
+        * (torch.finfo(dtype).bits // 8)
     )
     if with_bias:
         memory += (
@@ -491,7 +551,6 @@ def benchmark(
             "hidden_size": hidden_size,
             "shard_intermediate_size": shard_intermediate_size,
             "dtype": dtype,
-            # "block_shape": block_shape,  # Always None now. disabled to reduce the number of columns
             "with_bias": with_bias,
             "act_type": act_type,
             "provider": provider,
@@ -504,6 +563,32 @@ def benchmark(
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--num-tokens", nargs="+", type=int, default=bs, help="Token counts"
+    )
+    parser.add_argument(
+        "--with-bias",
+        nargs="+",
+        type=int,
+        choices=[0, 1],
+        default=[int(b) for b in with_bias],
+        help="Bias modes (0=no bias, 1=bias)",
+    )
+    parser.add_argument(
+        "--shape-groups",
+        nargs="+",
+        choices=SHAPE_GROUPS,
+        default=SHAPE_GROUPS,
+        help="Shape config groups to run",
+    )
+    args = parser.parse_args()
+    benchmark.benchmarks.x_vals = build_configs(
+        args.num_tokens, [bool(b) for b in args.with_bias], args.shape_groups
+    )
+
     benchmark.run(print_data=False)
     print("Benchmark finished!")
 

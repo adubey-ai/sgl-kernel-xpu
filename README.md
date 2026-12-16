@@ -1,6 +1,6 @@
 # SGL Kernel for XPU
 
-A fork of [Kernel Library](https://github.com/sgl-project/sglang/tree/main/sgl-kernel) for SGLang support on Intel GPU backend
+sglang-kernel-xpu is the official kernel library of the [SGLang](https://github.com/sgl-project/sglang) framework for Intel XPU, which delivers high-performance, production-ready compute primitives on Intel XPU platforms.
 
 [![PyPI](https://img.shields.io/pypi/v/sgl-kernel)](https://pypi.org/project/sgl-kernel)
 
@@ -16,6 +16,67 @@ Development build:
 source /PATH/TO/ONEAPI/setvars.sh
 pip install -v .
 ```
+
+### Optional Build Toggles
+
+You can selectively disable feature groups during build with these environment
+variables (default is `ON` for all):
+
+| Variable | Default | Set to `OFF`/`0` to disable |
+| --- | --- | --- |
+| `USE_MOE` | `ON` | MoE group gemm kernels |
+| `USE_FMHA` | `ON` | Flash attention kernels (`fwd`) |
+| `USE_GDN` | `ON` | Gated DeltaNet attention kernels |
+| `USE_MLA` | `ON` | MLA decode/prefill/sparse-decode kernels |
+| `USE_QSA` | `ON` | QSA sparse attention and indexer preparation and MQA scoring |
+| `USE_MLA_SPARSE_FUSED` | `OFF` | Fused (single-pass) sparse MLA decode kernel (optimization track) |
+
+There are also opt-in switches (default `OFF`):
+
+| Variable | Default | Set to `ON`/`1` to enable |
+| --- | --- | --- |
+| `USE_SYCL_JIT` | `OFF` | Runtime-JIT kernels (FMHA/MLA/MoE/GDN compiled on demand instead of AOT) |
+| `USE_MONO_DECODE` | `OFF` | Xe2 mono decode kernels for Qwen3.5 / Qwen3.6 MoE at TP2, used by SGLang's `--enable-xpu-monokernel` (e.g. `USE_MONO_DECODE=ON pip install -v .`) |
+
+Notes:
+- `OFF` and `0` are both accepted.
+- Values are case-insensitive (`off`, `Off`, `OFF` all work).
+
+Examples:
+
+```bash
+# Disable MoE only
+USE_MOE=OFF pip install -v .
+
+# Same as above
+USE_MOE=0 pip install -v .
+
+# Disable all three
+USE_MOE=0 USE_FMHA=OFF USE_MLA=off pip install -v .
+```
+
+### Runtime-JIT Kernels (`USE_SYCL_JIT`)
+
+By default all kernels are compiled ahead-of-time (AOT). Setting the
+`USE_SYCL_JIT` environment variable (or CMake option) to `ON`/`1` opts into the
+runtime-JIT path: the FMHA, MLA, MoE grouped-GEMM and GDN kernels are **not**
+instantiated at build time. Instead their `*.cpp.in` templates are compiled on
+demand with `icpx` on first use and cached as `.so` files, which shortens the
+build and shrinks the wheel.
+
+```bash
+source /PATH/TO/ONEAPI/setvars.sh
+USE_SYCL_JIT=ON pip install -v .
+```
+
+Notes:
+- The **first** call into a JIT kernel triggers a synchronous `icpx` compile of
+  that configuration; it can take seconds to minutes and may look like a hang.
+  Subsequent calls hit the on-disk cache and start immediately.
+- Torch include/lib paths are exported automatically at import time. Optional
+  runtime overrides: `SGL_JIT_CACHE_DIR` (compiled-`.so` cache dir),
+  `SGL_JIT_CUTLASS_INCLUDE` (CUTLASS-SYCL include dirs, needed if the headers
+  were not packaged), `SGL_JIT_INCLUDE_ROOT` (override the package include root).
 
 
 ### Build with [ccache](https://github.com/ccache/ccache)

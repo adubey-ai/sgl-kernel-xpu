@@ -33,35 +33,41 @@
 #include <torch/all.h>
 
 #include <cmath>
+#include <limits>
 #include <sycl/sycl.hpp>
 
+#include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
 #include "cutlass/float8.h"
+#include "sgl_kernel_export.h"
+
+// Xe35 fused-VISA quantize atom: mul + F32->HF + fcvt(HF->E4M3/E5M2).
+// Only available with the bumped CRI cutlass pin (>= 1e7e39b07). Include
+// `cute/tensor.hpp` BEFORE `quantize_xe.hpp`: the latter pulls in
+// `cute/util/sycl_vec.hpp` which references `cute::Int<>` and `cute::ceil_div`
+// at namespace scope without declaring them itself, so anything that brings
+// those names in (tensor.hpp does) has to be visible first. clang-format off
+// protects the order from alphabetical include sorting.
+#if defined(SYCL_INTEL_TARGET) && (SYCL_INTEL_TARGET == 35)
+// clang-format off
+#include <cute/tensor.hpp>
+#include <cute/arch/quantize_xe.hpp>
+// clang-format on
+#endif
 
 namespace at::native::xpu {
 
 constexpr float LOCAL_ABSMAX_ABS = 1e-10;
+// Default per-lane primary-load width in bytes. The fast Xe35 FP8 dispatch
+// overrides this via the VEC_NUM_BYTES template parameter so that one quant
+// group fits in a single SIMD-16 subgroup (THREADS_PER_SUBWARP=16) and each
+// lane carries a multiple of 4 elements for the cute quantize atom.
 constexpr uint32_t INPUT_PRIMARY_VEC_NUM_BYTES = 32;
 
 // Use SYCL native vector type for efficient loading
 template <typename T, uint32_t N>
 using vec_t = sycl::vec<T, N>;
-
-template <typename T>
-struct DtypeInfo;
-
-template <>
-struct DtypeInfo<int8_t> {
-  static constexpr float MIN = -128;
-  static constexpr float MAX = 127;
-};
-
-template <>
-struct DtypeInfo<c10::Float8_e4m3fn> {
-  static constexpr float MIN = -448;
-  static constexpr float MAX = 448;
-};
 
 struct dim3 {
   int x, y, z;
@@ -75,7 +81,9 @@ template <
     bool IS_COLUMN_MAJOR,
     bool SCALE_UE8M0,
     bool FUSE_SILU_AND_MUL,
-    typename scale_packed_t>
+    typename scale_packed_t,
+    int SUB_GROUP_SIZE = 32,
+    uint32_t VEC_NUM_BYTES = INPUT_PRIMARY_VEC_NUM_BYTES>
 struct MainKernel {
   MainKernel(
       const T* input,
@@ -104,10 +112,23 @@ struct MainKernel {
         num_tokens_per_expert(num_tokens_per_expert) {}
 
   using float2 = sycl::vec<float, 2>;
-  using dst_dtype_info = DtypeInfo<DST_DTYPE>;
   using scale_element_t = std::conditional_t<SCALE_UE8M0, uint8_t, float>;
   static_assert(sizeof(scale_packed_t) % sizeof(scale_element_t) == 0);
   using fp8x2_storage_t = uint16_t;
+
+  // Xe35 fused-VISA quantize fast path. Conditions mirror v1 (see
+  // per_token_group_quant_8bit.cpp): the cute atom expects one quant group per
+  // SIMD-16 subgroup so the per-value scale broadcast (<0;1,0>) is uniform,
+  // and processes elements in chunks of 4. SCALE_UE8M0 / non-E4M3 fall through
+  // to the scalar emulator below.
+  static constexpr uint32_t INPUT_PRIMARY_VEC_SIZE_CT = VEC_NUM_BYTES / sizeof(T);
+  static constexpr bool USE_XE35_FAST_FP8 =
+#if defined(SYCL_INTEL_TARGET) && (SYCL_INTEL_TARGET == 35)
+      std::is_same_v<DST_DTYPE, c10::Float8_e4m3fn> && SUB_GROUP_SIZE == 16 && THREADS_PER_SUBWARP == 16 &&
+      (INPUT_PRIMARY_VEC_SIZE_CT % 4 == 0);
+#else
+      false;
+#endif
 
   inline float silu(const float& val) const {
     float half = 0.5f * val;
@@ -136,14 +157,15 @@ struct MainKernel {
 
   // Copied and modified from DeepEP
   inline void calculate_fp8_scales(float amax, float& scale, float& scale_inv) const {
-    constexpr float MAX_8BIT_INV = 1.0f / dst_dtype_info::MAX;
+    const float max_8bit = static_cast<float>(std::numeric_limits<DST_DTYPE>::max());
+    const float MAX_8BIT_INV = 1.0f / max_8bit;
     if constexpr (SCALE_UE8M0) {
       auto exp_scale_inv = fast_log2_ceil(amax * MAX_8BIT_INV);
       scale = fast_pow2(-exp_scale_inv);
       scale_inv = fast_pow2(exp_scale_inv);
     } else {
       scale_inv = amax * MAX_8BIT_INV;
-      scale = dst_dtype_info::MAX / amax;
+      scale = max_8bit / amax;
     }
   }
 
@@ -163,8 +185,9 @@ struct MainKernel {
       const int lane_id,
       const int input_group_start_offset,
       sycl::sub_group sg) const {
-    constexpr uint32_t INPUT_PRIMARY_VEC_SIZE = INPUT_PRIMARY_VEC_NUM_BYTES / sizeof(T);
-    constexpr uint32_t INPUT_PRIMARY_INT4_SIZE = INPUT_PRIMARY_VEC_NUM_BYTES / (4 * sizeof(int));
+    constexpr uint32_t INPUT_PRIMARY_VEC_SIZE = VEC_NUM_BYTES / sizeof(T);
+    constexpr uint32_t INPUT_PRIMARY_INT4_SIZE = VEC_NUM_BYTES / (4 * sizeof(int));
+    static_assert(INPUT_PRIMARY_INT4_SIZE >= 1, "Per-lane chunk must be at least one 16-byte int4");
 
     const int offset_num_groups = expert_idx * num_tokens_per_expert * hidden_dim_num_groups +
                                   token_idx * hidden_dim_num_groups + hidden_dim_group_idx;
@@ -197,26 +220,55 @@ struct MainKernel {
     constexpr int num_elems_per_pack = static_cast<int>(sizeof(scale_packed_t) / sizeof(scale_element_t));
     scale_element_t* scale_output;
     if constexpr (IS_COLUMN_MAJOR) {
-      constexpr int scale_token_stride = 1;
+      // Column-major interleaved pattern:
+      // Logical input: [token_idx, group_idx]
+      // Column-major flattening: flat_idx = token_idx + group_idx * num_tokens_per_expert
+      // Reshape to output: output_row = flat_idx / num_groups, output_col = flat_idx % num_groups
+      //
+      // This produces the interleaved pattern:
+      // Memory: [t0_g0, t1_g0, t0_g1, t1_g1, ...]
+      // Reshaped as (num_tokens, num_groups):
+      //   [[t0_g0, t1_g0, t0_g1],
+      //    [t1_g1, t0_g2, t1_g2]]
 
-      const int hidden_idx_packed = hidden_dim_group_idx / num_elems_per_pack;
-      const int pack_idx = hidden_dim_group_idx % num_elems_per_pack;
+      const int flat_idx = token_idx + hidden_dim_group_idx * num_tokens_per_expert;
+      const int output_token_idx = flat_idx / hidden_dim_num_groups;
+      const int output_group_idx = flat_idx % hidden_dim_num_groups;
+
+      const int hidden_idx_packed = output_group_idx / num_elems_per_pack;
+      const int pack_idx = output_group_idx % num_elems_per_pack;
+
+      constexpr int scale_token_stride = 1;
       scale_output = reinterpret_cast<scale_element_t*>(output_s) +
                      (expert_idx * scale_expert_stride * num_elems_per_pack +
                       hidden_idx_packed * scale_hidden_stride * num_elems_per_pack +
-                      token_idx * scale_token_stride * num_elems_per_pack + pack_idx);
+                      output_token_idx * scale_token_stride * num_elems_per_pack + pack_idx);
     } else {
-      static_assert(!SCALE_UE8M0);
+      // Row-major: scale_packed_t is instantiated to scale_element_t
+      // (uint8_t for UE8M0, float otherwise), so this is a plain
+      // one-element-per-group index -- no reinterpret needed. This is the
+      // plain [tokens, K/group] uint8 UE8M0 scale consumed directly by e.g.
+      // torch._scaled_mm BlockWise1x32.
+      static_assert(std::is_same_v<scale_packed_t, scale_element_t>);
       scale_output = output_s + offset_num_groups;
     }
 
-    // can speed up if too slow
+    // TMA alignment padding for column-major mode
+    // When scales are packed (scale_tma_aligned=True), we need to zero-initialize
+    // the unused bytes in the pack to avoid reading garbage values.
+    // Only the lane writing to the last pack position needs to zero the remaining bytes.
     if constexpr (IS_COLUMN_MAJOR and SCALE_UE8M0) {
+      const int flat_idx = token_idx + hidden_dim_group_idx * num_tokens_per_expert;
+      const int output_group_idx = flat_idx % hidden_dim_num_groups;
+      const int pack_idx = output_group_idx % num_elems_per_pack;
+
+      // If this is the last group and lane_id==0, zero out the bytes after our write
       const int remainder_num_groups = hidden_dim_num_groups % num_elems_per_pack;
-      if ((remainder_num_groups != 0) and (hidden_dim_group_idx == hidden_dim_num_groups - 1) and
-          (lane_id < num_elems_per_pack - remainder_num_groups)) {
-        const int shift = 1 + lane_id;
-        *(scale_output + shift) = 0;
+      if (lane_id == 0 && remainder_num_groups != 0 && output_group_idx == hidden_dim_num_groups - 1) {
+        // Zero the bytes after the one we'll write (pack_idx)
+        for (int i = pack_idx + 1; i < num_elems_per_pack; i++) {
+          *(scale_output + (i - pack_idx)) = 0;
+        }
       }
     }
 
@@ -280,17 +332,42 @@ struct MainKernel {
     using output_vec_type = vec_t<output_storage_t, INPUT_PRIMARY_VEC_SIZE>;
     output_vec_type output_vec;
 
-    for (uint32_t j = 0; j < INPUT_PRIMARY_VEC_SIZE; j++) {
-      float val = input_primary_vec[j];
-      float q_val = sycl::fmin(sycl::fmax(val * inv_y_s, min_8bit), max_8bit);
+    if constexpr (USE_XE35_FAST_FP8) {
+#if defined(SYCL_INTEL_TARGET) && (SYCL_INTEL_TARGET == 35)
+      // Xe35 fused-VISA path: mul + F32->HF + fcvt(HF->E4M3) per 4 elements.
+      // The asm saturates on overflow (matches the [-448, 448] clamp the
+      // scalar path applies for E4M3), and broadcasts inv_y_s across the 16
+      // lanes of the subgroup (one quant group per subgroup -> uniform scale).
+      using Atom = cute::Xe_Quantize_Optimized<float, cutlass::float_e4m3_t>;
+      cute::intel::float4 scales{inv_y_s, inv_y_s, inv_y_s, inv_y_s};
+#pragma unroll
+      for (uint32_t j = 0; j < INPUT_PRIMARY_VEC_SIZE; j += 4) {
+        cute::intel::float4 src{
+            static_cast<float>(input_primary_vec[j]),
+            static_cast<float>(input_primary_vec[j + 1]),
+            static_cast<float>(input_primary_vec[j + 2]),
+            static_cast<float>(input_primary_vec[j + 3])};
+        cute::intel::uchar4 dst;
+        Atom::quantize(&src, &dst, scales);
+        output_vec[j] = dst[0];
+        output_vec[j + 1] = dst[1];
+        output_vec[j + 2] = dst[2];
+        output_vec[j + 3] = dst[3];
+      }
+#endif
+    } else {
+      for (uint32_t j = 0; j < INPUT_PRIMARY_VEC_SIZE; j++) {
+        float val = input_primary_vec[j];
+        float q_val = sycl::fmin(sycl::fmax(val * inv_y_s, min_8bit), max_8bit);
 
-      // Special handling for FP8 types using CUTLASS
-      if constexpr (std::is_same_v<DST_DTYPE, c10::Float8_e4m3fn>) {
-        // TODO: Remove CUTLASS emulation of float e4m3_t and use native SYCL FP8 when available
-        DST_DTYPE fp8_val = static_cast<DST_DTYPE>(q_val);
-        output_vec[j] = sycl::bit_cast<output_storage_t>(fp8_val);
-      } else {
-        output_vec[j] = static_cast<DST_DTYPE>(q_val);
+        // Special handling for FP8 types using CUTLASS
+        if constexpr (std::is_same_v<DST_DTYPE, c10::Float8_e4m3fn>) {
+          // TODO: Remove CUTLASS emulation of float e4m3_t and use native SYCL FP8 when available
+          DST_DTYPE fp8_val = static_cast<DST_DTYPE>(q_val);
+          output_vec[j] = sycl::bit_cast<output_storage_t>(fp8_val);
+        } else {
+          output_vec[j] = static_cast<DST_DTYPE>(q_val);
+        }
       }
     }
 
@@ -325,7 +402,9 @@ template <
     bool IS_COLUMN_MAJOR,
     bool SCALE_UE8M0,
     bool FUSE_SILU_AND_MUL,
-    typename scale_packed_t>
+    typename scale_packed_t,
+    int SUB_GROUP_SIZE = 32,
+    uint32_t VEC_NUM_BYTES = INPUT_PRIMARY_VEC_NUM_BYTES>
 struct NaiveKernel : MainKernel<
                          GROUP_SIZE,
                          THREADS_PER_SUBWARP,
@@ -334,7 +413,9 @@ struct NaiveKernel : MainKernel<
                          IS_COLUMN_MAJOR,
                          SCALE_UE8M0,
                          FUSE_SILU_AND_MUL,
-                         scale_packed_t> {
+                         scale_packed_t,
+                         SUB_GROUP_SIZE,
+                         VEC_NUM_BYTES> {
   NaiveKernel(
       const T* input,
       DST_DTYPE* output_q,
@@ -356,7 +437,9 @@ struct NaiveKernel : MainKernel<
             IS_COLUMN_MAJOR,
             SCALE_UE8M0,
             FUSE_SILU_AND_MUL,
-            scale_packed_t>(
+            scale_packed_t,
+            SUB_GROUP_SIZE,
+            VEC_NUM_BYTES>(
             input,
             output_q,
             output_s,
@@ -386,7 +469,7 @@ struct NaiveKernel : MainKernel<
            token_idx * hidden_size * (FUSE_SILU_AND_MUL ? 2 : 1) + hidden_dim_group_idx * group_size;
   }
 
-  [[sycl::reqd_sub_group_size(32)]]
+  [[sycl::reqd_sub_group_size(SUB_GROUP_SIZE)]]
   void operator()(sycl::nd_item<3> item) const {
     constexpr int expert_idx = 0;
 
@@ -433,7 +516,9 @@ template <
     bool IS_COLUMN_MAJOR,
     bool SCALE_UE8M0,
     bool FUSE_SILU_AND_MUL,
-    typename scale_packed_t>
+    typename scale_packed_t,
+    int SUB_GROUP_SIZE = 32,
+    uint32_t VEC_NUM_BYTES = INPUT_PRIMARY_VEC_NUM_BYTES>
 struct MaskedKernel : MainKernel<
                           GROUP_SIZE,
                           THREADS_PER_SUBWARP,
@@ -442,7 +527,9 @@ struct MaskedKernel : MainKernel<
                           IS_COLUMN_MAJOR,
                           SCALE_UE8M0,
                           FUSE_SILU_AND_MUL,
-                          scale_packed_t> {
+                          scale_packed_t,
+                          SUB_GROUP_SIZE,
+                          VEC_NUM_BYTES> {
   MaskedKernel(
       const T* input,
       DST_DTYPE* output_q,
@@ -464,7 +551,9 @@ struct MaskedKernel : MainKernel<
             IS_COLUMN_MAJOR,
             SCALE_UE8M0,
             FUSE_SILU_AND_MUL,
-            scale_packed_t>(
+            scale_packed_t,
+            SUB_GROUP_SIZE,
+            VEC_NUM_BYTES>(
             input,
             output_q,
             output_s,
@@ -495,7 +584,7 @@ struct MaskedKernel : MainKernel<
            token_idx * hidden_size * (FUSE_SILU_AND_MUL ? 2 : 1) + hidden_dim_group_idx * group_size;
   }
 
-  [[sycl::reqd_sub_group_size(32)]]
+  [[sycl::reqd_sub_group_size(SUB_GROUP_SIZE)]]
   void operator()(sycl::nd_item<3> item) const {
     int threadIdx_x = item.get_local_linear_id();
     const int64_t subwarp_id = threadIdx_x / THREADS_PER_SUBWARP;
@@ -538,8 +627,8 @@ struct MaskedKernel : MainKernel<
 struct NaiveScheduler {
   static void compute_exec_config(
       int threads_per_subwarp,
-      int num_local_experts,
-      int hidden_dim_num_groups,
+      [[maybe_unused]] int num_local_experts,
+      [[maybe_unused]] int hidden_dim_num_groups,
       int num_groups,
       int& subwarps_per_block,
       dim3& grid,
@@ -570,14 +659,14 @@ struct MaskedLayoutScheduler {
       int threads_per_subwarp,
       int num_local_experts,
       int hidden_dim_num_groups,
-      int num_groups,
+      [[maybe_unused]] int num_groups,
       int& subwarps_per_block,
       dim3& grid,
       dim3& block) {
     subwarps_per_block = SUBWARPS_PER_BLOCK;
     TORCH_CHECK(hidden_dim_num_groups % subwarps_per_block == 0);
     grid = dim3{hidden_dim_num_groups / subwarps_per_block, TOKEN_DIM_BLOCK_NUM_PER_EXPERT, num_local_experts};
-    block = dim3{subwarps_per_block * threads_per_subwarp};
+    block = dim3{subwarps_per_block * threads_per_subwarp, 1, 1};
   }
 };
 
@@ -590,7 +679,9 @@ template <
     bool IS_COLUMN_MAJOR = false,
     bool SCALE_UE8M0 = false,
     bool FUSE_SILU_AND_MUL = false,
-    typename scale_packed_t = std::conditional_t<SCALE_UE8M0, uint32_t, float>>
+    typename scale_packed_t = std::conditional_t<SCALE_UE8M0, uint32_t, float>,
+    int SUB_GROUP_SIZE = 32,
+    uint32_t VEC_NUM_BYTES = INPUT_PRIMARY_VEC_NUM_BYTES>
 void per_token_group_quant_8bit_kernel_impl(
     const T* input,
     DST_DTYPE* output_q,
@@ -617,7 +708,9 @@ void per_token_group_quant_8bit_kernel_impl(
         IS_COLUMN_MAJOR,
         SCALE_UE8M0,
         FUSE_SILU_AND_MUL,
-        scale_packed_t>;
+        scale_packed_t,
+        SUB_GROUP_SIZE,
+        VEC_NUM_BYTES>;
 
     auto stream = at::xpu::getCurrentXPUStream();
     auto queue = stream.queue();
@@ -653,7 +746,9 @@ void per_token_group_quant_8bit_kernel_impl(
         IS_COLUMN_MAJOR,
         SCALE_UE8M0,
         FUSE_SILU_AND_MUL,
-        scale_packed_t>;
+        scale_packed_t,
+        SUB_GROUP_SIZE,
+        VEC_NUM_BYTES>;
 
     auto stream = at::xpu::getCurrentXPUStream();
     auto queue = stream.queue();
@@ -684,7 +779,7 @@ void per_token_group_quant_8bit_kernel_impl(
   }
 }
 
-void sgl_per_token_group_quant_8bit_v2(
+SGL_KERNEL_EXPORT void sgl_per_token_group_quant_8bit_v2(
     // vanilla: (num_tokens, hidden_size)
     // fuse_silu_and_mul: (num_tokens, hidden_size * 2)
     // fuse_silu_and_mul + masked_layout: (num_experts, num_tokens-with-padding, hidden_size * 2)
@@ -720,6 +815,15 @@ void sgl_per_token_group_quant_8bit_v2(
   const int scale_expert_stride = masked_layout ? static_cast<int>(output_s.stride(0)) : 0;
   const int scale_hidden_stride = static_cast<int>(output_s.stride(-1));
 
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  const double flops = static_cast<double>(input.numel());
+  const double bytes = static_cast<double>(input.numel()) * static_cast<double>(input.element_size()) +
+                       static_cast<double>(output_q.numel()) * static_cast<double>(output_q.element_size()) +
+                       static_cast<double>(output_s.numel()) * static_cast<double>(output_s.element_size());
+  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
+  SGL_KERNEL_PERF_SCOPE("per_token_group_quant_8bit_v2", profiling_queue, bytes, flops);
+#endif
+
 #define LAUNCH_KERNEL_INNER(SCHEDULER, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, output_s_dtype, ...)           \
   do {                                                                                                               \
     int subwarps_per_block;                                                                                          \
@@ -744,34 +848,117 @@ void sgl_per_token_group_quant_8bit_v2(
         num_tokens_per_expert);                                                                                      \
   } while (0)
 
-#define LAUNCH_KERNEL(GROUP_SIZE, T, DST_DTYPE)                                                                     \
-  do {                                                                                                              \
-    constexpr int THREADS_PER_SUBWARP = GROUP_SIZE / 16;                                                            \
-    TORCH_CHECK(THREADS_PER_SUBWARP* INPUT_PRIMARY_VEC_NUM_BYTES == group_size * sizeof(T));                        \
-                                                                                                                    \
-    using dst_dtype_info = DtypeInfo<DST_DTYPE>;                                                                    \
-    CHECK_EQ(dst_dtype_info::MIN, min_8bit);                                                                        \
-    CHECK_EQ(dst_dtype_info::MAX, max_8bit);                                                                        \
-                                                                                                                    \
-    if (is_column_major) {                                                                                          \
-      if (scale_ue8m0) {                                                                                            \
-        if (fuse_silu_and_mul) {                                                                                    \
-          if (masked_layout) {                                                                                      \
-            LAUNCH_KERNEL_INNER(                                                                                    \
-                MaskedLayoutScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true, true);  \
-          } else {                                                                                                  \
-            LAUNCH_KERNEL_INNER(                                                                                    \
-                NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true, true);         \
-          }                                                                                                         \
-        } else {                                                                                                    \
-          LAUNCH_KERNEL_INNER(NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true); \
-        }                                                                                                           \
-      } else {                                                                                                      \
-        LAUNCH_KERNEL_INNER(NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, float, true);            \
-      }                                                                                                             \
-    } else {                                                                                                        \
-      LAUNCH_KERNEL_INNER(NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, float, false);             \
-    }                                                                                                               \
+// Xe35 fast-path eligibility check (FP8 only, GROUP_SIZE big enough to fit a
+// full quant group in one SIMD-16 subgroup with >=4 elements per lane).
+// Keep this as a compile-time bool so the variadic LAUNCH_KERNEL_INNER macro
+// expansion below stays a single function-template instantiation.
+#if defined(SYCL_INTEL_TARGET) && (SYCL_INTEL_TARGET == 35)
+#define V2_USE_XE35_FP8(GROUP_SIZE, T, DST_DTYPE) \
+  (std::is_same_v<DST_DTYPE, c10::Float8_e4m3fn> && (GROUP_SIZE) >= 64 && ((GROUP_SIZE) / 16) * sizeof(T) >= 16)
+#else
+#define V2_USE_XE35_FP8(GROUP_SIZE, T, DST_DTYPE) false
+#endif
+
+#define LAUNCH_KERNEL(GROUP_SIZE, T, DST_DTYPE)                                                            \
+  do {                                                                                                     \
+    /* Default SIMD-32 layout. Each subgroup carries 32/THREADS_PER_SUBWARP quant groups. */               \
+    constexpr int THREADS_PER_SUBWARP_DEFAULT = GROUP_SIZE / 16;                                           \
+    constexpr int SUB_GROUP_SIZE_DEFAULT = 32;                                                             \
+    constexpr uint32_t VEC_NUM_BYTES_DEFAULT = INPUT_PRIMARY_VEC_NUM_BYTES;                                \
+    /* Xe35 fast path: one quant group fills one SIMD-16 subgroup so the cute */                           \
+    /* vISA atom can broadcast inv_y_s and process 4 elements per lane per call. */                        \
+    constexpr int THREADS_PER_SUBWARP_FAST = 16;                                                           \
+    constexpr int SUB_GROUP_SIZE_FAST = 16;                                                                \
+    constexpr uint32_t VEC_NUM_BYTES_FAST = (GROUP_SIZE) * sizeof(T) / 16;                                 \
+    constexpr bool use_fast = V2_USE_XE35_FP8(GROUP_SIZE, T, DST_DTYPE);                                   \
+    constexpr int THREADS_PER_SUBWARP = use_fast ? THREADS_PER_SUBWARP_FAST : THREADS_PER_SUBWARP_DEFAULT; \
+    constexpr int SUB_GROUP_SIZE_SEL = use_fast ? SUB_GROUP_SIZE_FAST : SUB_GROUP_SIZE_DEFAULT;            \
+    constexpr uint32_t VEC_NUM_BYTES_SEL = use_fast ? VEC_NUM_BYTES_FAST : VEC_NUM_BYTES_DEFAULT;          \
+    TORCH_CHECK(THREADS_PER_SUBWARP* VEC_NUM_BYTES_SEL == group_size * sizeof(T));                         \
+                                                                                                           \
+    CHECK_EQ(static_cast<float>(std::numeric_limits<DST_DTYPE>::lowest()), min_8bit);                      \
+    CHECK_EQ(static_cast<float>(std::numeric_limits<DST_DTYPE>::max()), max_8bit);                         \
+                                                                                                           \
+    if (is_column_major) {                                                                                 \
+      if (scale_ue8m0) {                                                                                   \
+        if (fuse_silu_and_mul) {                                                                           \
+          SGL_DISPATCH_BOOL(masked_layout, MASKED_LAYOUT, [&] {                                            \
+            using Scheduler = std::conditional_t<MASKED_LAYOUT, MaskedLayoutScheduler, NaiveScheduler>;    \
+            LAUNCH_KERNEL_INNER(                                                                           \
+                Scheduler,                                                                                 \
+                GROUP_SIZE,                                                                                \
+                THREADS_PER_SUBWARP,                                                                       \
+                T,                                                                                         \
+                DST_DTYPE,                                                                                 \
+                uint32_t,                                                                                  \
+                true,                                                                                      \
+                true,                                                                                      \
+                true,                                                                                      \
+                uint32_t,                                                                                  \
+                SUB_GROUP_SIZE_SEL,                                                                        \
+                VEC_NUM_BYTES_SEL);                                                                        \
+          });                                                                                              \
+        } else {                                                                                           \
+          LAUNCH_KERNEL_INNER(                                                                             \
+              NaiveScheduler,                                                                              \
+              GROUP_SIZE,                                                                                  \
+              THREADS_PER_SUBWARP,                                                                         \
+              T,                                                                                           \
+              DST_DTYPE,                                                                                   \
+              uint32_t,                                                                                    \
+              true,                                                                                        \
+              true,                                                                                        \
+              false,                                                                                       \
+              uint32_t,                                                                                    \
+              SUB_GROUP_SIZE_SEL,                                                                          \
+              VEC_NUM_BYTES_SEL);                                                                          \
+        }                                                                                                  \
+      } else {                                                                                             \
+        LAUNCH_KERNEL_INNER(                                                                               \
+            NaiveScheduler,                                                                                \
+            GROUP_SIZE,                                                                                    \
+            THREADS_PER_SUBWARP,                                                                           \
+            T,                                                                                             \
+            DST_DTYPE,                                                                                     \
+            float,                                                                                         \
+            true,                                                                                          \
+            false,                                                                                         \
+            false,                                                                                         \
+            float,                                                                                         \
+            SUB_GROUP_SIZE_SEL,                                                                            \
+            VEC_NUM_BYTES_SEL);                                                                            \
+      }                                                                                                    \
+    } else if (scale_ue8m0) {                                                                              \
+      /* Plain row-major UE8M0: output_s is uint8 [tokens, K/group]; override */                           \
+      /* scale_packed_t=uint8_t so storage type matches the tensor. */                                     \
+      LAUNCH_KERNEL_INNER(                                                                                 \
+          NaiveScheduler,                                                                                  \
+          GROUP_SIZE,                                                                                      \
+          THREADS_PER_SUBWARP,                                                                             \
+          T,                                                                                               \
+          DST_DTYPE,                                                                                       \
+          uint8_t,                                                                                         \
+          false,                                                                                           \
+          true,                                                                                            \
+          false,                                                                                           \
+          uint8_t,                                                                                         \
+          SUB_GROUP_SIZE_SEL,                                                                              \
+          VEC_NUM_BYTES_SEL);                                                                              \
+    } else {                                                                                               \
+      LAUNCH_KERNEL_INNER(                                                                                 \
+          NaiveScheduler,                                                                                  \
+          GROUP_SIZE,                                                                                      \
+          THREADS_PER_SUBWARP,                                                                             \
+          T,                                                                                               \
+          DST_DTYPE,                                                                                       \
+          float,                                                                                           \
+          false,                                                                                           \
+          false,                                                                                           \
+          false,                                                                                           \
+          float,                                                                                           \
+          SUB_GROUP_SIZE_SEL,                                                                              \
+          VEC_NUM_BYTES_SEL);                                                                              \
+    }                                                                                                      \
   } while (0)
 
 #define LAUNCH_KERNEL_OUTER(...)                    \
@@ -793,20 +980,19 @@ void sgl_per_token_group_quant_8bit_v2(
   }                                                 \
   while (0)
 
-  SYCL_DISPATCH_ONLY_FLOATING16_TYPES(
-      at::ScalarType::BFloat16, at::ScalarType::Half, input.scalar_type(), "sgl_per_token_group_quant_8bit_v2", [&]() {
-        if (dst_type == at::ScalarType::Char) {
-          LAUNCH_KERNEL_OUTER(scalar_t, int8_t);
-          return true;
-        } else if (dst_type == at::ScalarType::Float8_e4m3fn) {
-          LAUNCH_KERNEL_OUTER(scalar_t, c10::Float8_e4m3fn);
-          return true;
-        }
-        return false;
-      });
+  SYCL_DISPATCH_FLOATING_TYPES_V1(input.scalar_type(), "sgl_per_token_group_quant_8bit_v2", [&]() {
+    if (dst_type == at::ScalarType::Char) {
+      LAUNCH_KERNEL_OUTER(scalar_t, int8_t);
+    } else if (dst_type == at::ScalarType::Float8_e4m3fn) {
+      LAUNCH_KERNEL_OUTER(scalar_t, c10::Float8_e4m3fn);
+    } else {
+      TORCH_CHECK(false, "Unsupported output_q dtype: ", dst_type);
+    }
+  });
 
 #undef LAUNCH_KERNEL
 #undef LAUNCH_KERNEL_INNER
+#undef LAUNCH_KERNEL_OUTER
 }
 
 }  // namespace at::native::xpu

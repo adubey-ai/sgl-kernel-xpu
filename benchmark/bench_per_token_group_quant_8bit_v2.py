@@ -133,10 +133,10 @@ def sglang_per_token_group_quant_8bit_layer(
 
 
 def calculate_diff(batch_size, seq_len, group_size, dst_dtype):
-    device = torch.device("xpu")
     hidden_dim = 7168
+    num_tokens = batch_size * seq_len
 
-    x = prepare_token_group_quant_test_data(batch_size * seq_len, hidden_dim)
+    x = prepare_token_group_quant_test_data(num_tokens, hidden_dim)
 
     x_q_ref, x_s_ref = sglang_per_token_group_quant_8bit_layer(
         x.clone(), group_size, dst_dtype, 1e-10, True, True, True, False, None, True
@@ -146,21 +146,24 @@ def calculate_diff(batch_size, seq_len, group_size, dst_dtype):
         x.clone(), group_size, dst_dtype, 1e-10, True, True, True, True, None, True
     )
 
+    # Unfused computes silu(gate) * up in fp32 and casts once on store, whereas the fused v2
+    # kernel casts silu(gate) to bf16 before multiplying by up. Compare unpacked uint8 UE8M0
+    # exponents instead of raw packed int32 words so a 1-step boundary flip is bounded cleanly.
+    exp_ref = x_s_ref.contiguous().view(torch.uint8).to(torch.int16)
+    exp_sglang = x_s_sglang.contiguous().view(torch.uint8).to(torch.int16)
+    exp_diff = (exp_ref - exp_sglang).abs()
+    mismatch_frac = (exp_diff != 0).float().mean().item()
+
     try:
-        torch.testing.assert_close(
-            x_s_ref.contiguous(),
-            x_s_sglang.contiguous(),
-            rtol=1e-3,
-            atol=1e-5,
-            msg=lambda message: message + f" {x_s_ref=} {x_s_sglang=}",
-        )
+        assert (
+            exp_diff.max().item() <= 1 and mismatch_frac < 0.01
+        ), f"UE8M0 exponent mismatch: max_diff={exp_diff.max().item()}, frac={mismatch_frac:.4f}"
         print(f"✅ {dst_dtype} implementations match")
     except AssertionError:
         print(
             f"{x.shape=} {x_q_ref.shape=} {x_s_ref.shape=} {x_q_sglang.shape=} {x_s_sglang.shape=}"
         )
         print(f"{x=}")
-        print(f"{masked_m=}")
         print(f"{x_q_ref=}")
         print(f"{x_s_ref=}")
         print(f"{x_q_sglang=}")
@@ -180,6 +183,29 @@ configs = list(
     )
 )
 
+# Shapes from the v1 Xe35 fcvt-asm commit (87d86d9) so the v2 fast path can be
+# compared against the same workloads. (batch=1, seq_len=N, hidden_dim, group).
+# hidden_dim is read from `prepare_token_group_quant_test_data` (fixed 7168
+# downstream); for these probes we pass hidden_dim explicitly.
+xe35_shapes = [
+    # (num_tokens, hidden_dim, group_size)
+    (128, 1024, 128),
+    (128, 7168, 128),
+    (512, 7168, 128),
+    (128, 7168, 32),
+]
+
+
+def _bench_bytes(num_tokens: int, hidden_dim: int) -> int:
+    """Effective traffic for the fused silu_and_mul + per-token-group quant FP8 kernel.
+
+    The fused kernel reads `(num_tokens, 2*hidden_dim)` bf16 and writes
+    `(num_tokens, hidden_dim)` fp8 + (negligible) scales.
+    """
+    bf16 = 2
+    fp8 = 1
+    return num_tokens * hidden_dim * (2 * bf16 + fp8)
+
 
 @triton.testing.perf_report(
     triton.testing.Benchmark(
@@ -194,9 +220,8 @@ configs = list(
         args={},
     )
 )
-def benchmark(batch_size, seq_len, group_size, dst_dtype, provider):
+def benchmark(batch_size, seq_len, group_size, dst_dtype, provider, hidden_dim=7168):
     device = torch.device("xpu")
-    hidden_dim = 7168
 
     x = prepare_token_group_quant_test_data(batch_size * seq_len, hidden_dim)
 
@@ -216,8 +241,53 @@ def benchmark(batch_size, seq_len, group_size, dst_dtype, provider):
     return 1000 * ms, 1000 * max_ms, 1000 * min_ms
 
 
+def benchmark_xe35_shapes():
+    """Run the v1 commit's reference shapes and report us + GB/s.
+
+    The v1 patch (87d86d9) reports 2-3x speedups on these shapes; this loop
+    reproduces them for the v2 fused kernel so the Xe35 fast-path lift is
+    visible.
+    """
+    print()
+    print("Xe35 reference shapes (fused silu_and_mul + per-token-group FP8 quant):")
+    print(f"  {'shape':<22} {'group':>6} {'time (us)':>12} {'eff GB/s':>10}")
+    for num_tokens, hidden_dim, group_size in xe35_shapes:
+        device = torch.device("xpu")
+        gen = torch.Generator(device="xpu")
+        gen.manual_seed(num_tokens * 10000 + hidden_dim)
+        x = torch.randn(
+            num_tokens,
+            hidden_dim * 2,
+            device=device,
+            dtype=torch.bfloat16,
+            generator=gen,
+        )
+        fn = lambda x=x, g=group_size: sglang_per_token_group_quant_8bit_layer(
+            x, g, fp8_type_, 1e-10, True, True, True, True, None, True
+        )
+        ms = triton.testing.do_bench(fn, quantiles=[0.5])
+        us = ms * 1000.0
+        gb_s = _bench_bytes(num_tokens, hidden_dim) / (ms * 1e-3) / 1e9
+        shape = f"{num_tokens}x{hidden_dim}"
+        print(f"  {shape:<22} {group_size:>6} {us:>12.2f} {gb_s:>10.1f}")
+
+
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--batch-sizes", nargs="+", type=int, default=batch_size_range)
+    parser.add_argument("--seq-lens", nargs="+", type=int, default=seq_len_range)
+    parser.add_argument("--group-sizes", nargs="+", type=int, default=group_size_range)
+    parser.add_argument("--hidden-dim", type=int, default=7168)
+    args = parser.parse_args()
+    benchmark.benchmarks.x_vals = list(
+        itertools.product(
+            args.batch_sizes, args.seq_lens, args.group_sizes, dst_dtype_range
+        )
+    )
 
     calculate_diff(batch_size=2, seq_len=32, group_size=128, dst_dtype=fp8_type_)
 
-    benchmark.run(print_data=True)
+    benchmark.run(print_data=True, hidden_dim=args.hidden_dim)
+    benchmark_xe35_shapes()

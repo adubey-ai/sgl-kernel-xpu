@@ -4,8 +4,10 @@
 
 #include <sycl/sycl.hpp>
 
+#include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "sgl_kernel_export.h"
 
 #define VEC_SIZE 4
 static constexpr int sub_group_size = 32;
@@ -242,7 +244,7 @@ struct MOEAlignBlockSizeSmallBatchExpertFunctor : public __SYCL_KER_CONFIG_CONVE
     int32_t* tokens_cnts = shared_mem + num_experts + 1;
 
     for (int i = 0; i < num_experts; ++i) {
-      tokens_cnts[num_experts + i] = 0;
+      tokens_cnts[(tid + 1) * num_experts + i] = 0;
     }
     item.barrier(sycl::access::fence_space::local_space);
 
@@ -309,7 +311,7 @@ struct MOEAlignBlockSizeSmallBatchExpertFunctor : public __SYCL_KER_CONFIG_CONVE
   sycl::local_accessor<int32_t> slm_;
 };
 
-void moe_align_block_size(
+SGL_KERNEL_EXPORT void moe_align_block_size(
     torch::Tensor topk_ids,
     int64_t num_experts,
     int64_t block_size,
@@ -318,22 +320,35 @@ void moe_align_block_size(
     torch::Tensor num_tokens_post_pad,
     torch::Tensor cumsum_buffer,
     bool pad_sorted_token_ids) {
-  auto q = sycl::queue();
-
   int threads = 1024;
   threads = ((threads + sub_group_size - 1) / sub_group_size) * sub_group_size;
 
-  DISPATCH_INTEGRAL_TYPES(topk_ids.scalar_type(), "moe_align_block_size_kernel", [&] {
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  // Purely memory-bound sort/count over topk_ids; ~4 flops per element for counting/scan.
+  const double numel = static_cast<double>(topk_ids.numel());
+  const double flops = 4.0 * numel;
+  const double bytes =
+      2.0 * numel * static_cast<double>(topk_ids.element_size()) + static_cast<double>(num_experts) * 4.0;
+  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
+  SGL_KERNEL_PERF_SCOPE("moe_align_block_size", profiling_queue, bytes, flops);
+#endif
+
+  AT_DISPATCH_INDEX_TYPES(topk_ids.scalar_type(), "moe_align_block_size_kernel", [&] {
     auto stream = at::xpu::getCurrentXPUStream();
     auto queue = stream.queue();
-    bool small_batch_expert_mode = (topk_ids.numel() < 1024) && (num_experts <= 64);
+    // The small-batch path (MOEAlignBlockSizeSmallBatchExpertFunctor) is disabled:
+    // it produced incorrect all-zero expert_ids on some Intel GPU/driver stacks
+    // (e.g. B580 with IGC 2.28.4 / compute-runtime 26.05) even though it is
+    // logically equivalent to the CUDA reference and passes on newer stacks. The
+    // general path below handles these inputs correctly across all tested devices.
+    bool small_batch_expert_mode = false;
 
     if (small_batch_expert_mode) {
       const int32_t threads_local = std::max((int32_t)num_experts, sub_group_size);
       auto range = sycl::nd_range<1>(sycl::range<1>(threads_local), sycl::range<1>(threads_local));
-      using SmallKernel = MOEAlignBlockSizeSmallBatchExpertFunctor<scalar_t>;
+      using SmallKernel = MOEAlignBlockSizeSmallBatchExpertFunctor<index_t>;
       SmallKernel kernel(
-          topk_ids.data_ptr<scalar_t>(),
+          topk_ids.data_ptr<index_t>(),
           sorted_token_ids.data_ptr<int32_t>(),
           experts_ids.data_ptr<int32_t>(),
           num_tokens_post_pad.data_ptr<int32_t>(),
@@ -344,10 +359,11 @@ void moe_align_block_size(
       sycl_kernel_submit(range.get_global_range(), range.get_local_range(), queue, kernel);
     } else {
       const size_t scan_size = next_pow2(num_experts);
-      const size_t shared_mem_size = (num_experts + (num_experts + 1) + scan_size + sub_group_size) * sizeof(int32_t);
-      using Kernel = MOEAlignBlockSizeFunctor<scalar_t>;
+      [[maybe_unused]] const size_t shared_mem_size =
+          (num_experts + (num_experts + 1) + scan_size + sub_group_size) * sizeof(int32_t);
+      using Kernel = MOEAlignBlockSizeFunctor<index_t>;
       Kernel kernel(
-          topk_ids.data_ptr<scalar_t>(),
+          topk_ids.data_ptr<index_t>(),
           sorted_token_ids.data_ptr<int32_t>(),
           experts_ids.data_ptr<int32_t>(),
           num_tokens_post_pad.data_ptr<int32_t>(),
@@ -358,15 +374,15 @@ void moe_align_block_size(
           pad_sorted_token_ids,
           scan_size);
       auto range = sycl::nd_range<1>(sycl::range<1>(threads), sycl::range<1>(threads));
-      auto local_range = range.get_local_range();
+      [[maybe_unused]] auto local_range = range.get_local_range();
       sycl_kernel_submit(range.get_global_range(), range.get_local_range(), queue, kernel);
 
       const int block_threads = std::min(256, (int)threads);
       const int num_blocks = (topk_ids.numel() + block_threads - 1) / block_threads;
 
-      using SortKernel = CountAndSortExpertTokensFunctor<scalar_t>;
+      using SortKernel = CountAndSortExpertTokensFunctor<index_t>;
       SortKernel count_and_sort_kernel(
-          topk_ids.data_ptr<scalar_t>(),
+          topk_ids.data_ptr<index_t>(),
           sorted_token_ids.data_ptr<int32_t>(),
           cumsum_buffer.data_ptr<int32_t>(),
           topk_ids.numel());

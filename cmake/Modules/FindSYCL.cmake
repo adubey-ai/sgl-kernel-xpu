@@ -218,6 +218,13 @@ macro(SYCL_WRAP_SRCS sycl_target generated_files)
   set(SYCL_include_dirs "${SYCL_INCLUDE_DIR}")
   list(APPEND SYCL_include_dirs "$<TARGET_PROPERTY:${sycl_target},INCLUDE_DIRECTORIES>")
 
+  # The genex above returns a flat list: CMake's SYSTEM marking (set by
+  # include_directories(SYSTEM ...) / target_include_directories(... SYSTEM ...))
+  # is not carried in INCLUDE_DIRECTORIES, so it would be lost here. Forward the
+  # third-party roots separately; run_sycl.cmake subtracts them from the -I list
+  # and re-emits them as -isystem.
+  set(SYCL_system_include_dirs "${SGL_SYSTEM_INCLUDE_DIRS}")
+
   set(SYCL_compile_definitions "$<TARGET_PROPERTY:${sycl_target},COMPILE_DEFINITIONS>")
 
   SYCL_GET_SOURCES_AND_OPTIONS(
@@ -383,7 +390,7 @@ macro(SYCL_LINK_DEVICE_OBJECTS output_file sycl_target sycl_offline_compiler_fla
     set(SYCL_device_link_flags
         ${link_type_flag}
         ${important_host_flags}
-        "${sycl_device_link_flags}")
+        ${sycl_device_link_flags})
 
     file(RELATIVE_PATH output_file_relative_path "${CMAKE_BINARY_DIR}" "${output_file}")
 
@@ -401,16 +408,6 @@ macro(SYCL_LINK_DEVICE_OBJECTS output_file sycl_target sycl_offline_compiler_fla
     endif()
 
     # Build the generated file and dependency file ##########################
-    # Only pass -Xs when there are offline compiler flags (AOT targets).
-    # For JIT (spir64) targets SYCL_OFFLINE_COMPILER_FLAGS is empty and
-    # passing a bare -Xs causes icx to consume the following -o flag as
-    # its argument, producing "no such file or directory" errors.
-    if(SYCL_OFFLINE_COMPILER_FLAGS)
-      set(_sycl_xs_flags -Xs ${SYCL_OFFLINE_COMPILER_FLAGS})
-    else()
-      set(_sycl_xs_flags)
-    endif()
-
     add_custom_command(
       OUTPUT ${output_file}
       DEPENDS ${object_files}

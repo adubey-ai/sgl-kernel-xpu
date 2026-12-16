@@ -29,14 +29,17 @@
  *
  **************************************************************************************************/
 #include <ATen/ATen.h>
+#include <c10/xpu/XPUStream.h>
 #include <cutlass/float8.h>
 
 #include <algorithm>
 #include <sycl/sycl.hpp>
 
-#include "MemoryAccess.h"
+#include "SGLKernelPerf.h"
 #include "SYCLHelpers.h"
 #include "Utils.h"
+#include "VecUtils.h"
+#include "sgl_kernel_export.h"
 
 // TODO: Remove this when sycl float8 is supported
 using cutlass::float_e4m3_t;
@@ -157,24 +160,33 @@ class PerTensorAbsMaxKernel {
   }
 };
 
-void sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor output_s, bool is_static) {
+SGL_KERNEL_EXPORT void
+sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor output_s, bool is_static) {
   CHECK_INPUT(input);
   CHECK_INPUT(output_q);
   CHECK_INPUT(output_s);
-  TORCH_CHECK(
-      input.scalar_type() == at::ScalarType::BFloat16 || input.scalar_type() == at::ScalarType::Half,
-      "input must be BFloat16/Half tensor");
-  TORCH_CHECK(output_q.scalar_type() == at::ScalarType::Float8_e4m3fn, "output must be Float8_e4m3fn tensor");
-  TORCH_CHECK(output_s.scalar_type() == at::ScalarType::Float, "scale must be Float tensor");
+  CHECK_DTYPES(input, at::kHalf, at::kBFloat16);
+  CHECK_DTYPE(at::kFloat8_e4m3fn, output_q);
+  CHECK_DTYPE(at::kFloat, output_s);
 
   const int block_size = 256;
   const int64_t num_elements = input.numel();
   const int num_blocks =
       std::min((num_elements + block_size - 1) / block_size, is_static ? (int64_t)4096 : (int64_t)2048);
 
-  auto& Q = dpcppGetCurrentQueue();
+  auto& Q = get_current_queue();
   sycl::range<1> global_range(num_blocks * block_size);
   sycl::range<1> local_range(block_size);
+
+#if defined(CUTLASS_SYCL_PROFILING_ENABLED)
+  // Per-tensor FP8 quant: one scale/mul per input element. Memory-bound.
+  const double flops = static_cast<double>(input.numel());
+  const double bytes = static_cast<double>(input.numel()) * static_cast<double>(input.element_size()) +
+                       static_cast<double>(output_q.numel()) * static_cast<double>(output_q.element_size()) +
+                       static_cast<double>(output_s.numel()) * static_cast<double>(output_s.element_size());
+  auto profiling_queue = at::xpu::getCurrentXPUStream().queue();
+  SGL_KERNEL_PERF_SCOPE("per_tensor_quant_fp8", profiling_queue, bytes, flops);
+#endif
 
 #define LAUNCH_KERNEL(T, DST_DTYPE, VEC_SIZE)                                           \
   do {                                                                                  \
@@ -193,30 +205,11 @@ void sgl_per_tensor_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor 
   } while (0)
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "sgl_per_tensor_quant_fp8", [&] {
-    using sycl_scalar_t = typename std::
-        conditional<std::is_same<scalar_t, at::Half>::value, sycl::half, sycl::ext::oneapi::bfloat16>::type;
+    using sycl_scalar_t = sycl_type_t<scalar_t>;
 
-    int vec_size = preferred_vector_width(dpcppGetDeviceIdOfCurrentQueue(), sizeof(sycl_scalar_t));
-
-    switch (vec_size) {
-      case 16:
-        LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, 16);
-        break;
-      case 8:
-        LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, 8);
-        break;
-      case 4:
-        LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, 4);
-        break;
-      case 2:
-        LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, 2);
-        break;
-      case 1:
-        LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, 1);
-        break;
-      default:
-        throw std::runtime_error("Unsupported vector size: " + std::to_string(vec_size));
-    }
+    // sycl::vec::load/store does not require vector-width alignment, so static max_vec_size is valid.
+    constexpr int vec_size = max_vec_size<sycl_scalar_t>();
+    LAUNCH_KERNEL(sycl_scalar_t, cutlass::float_e4m3_t, vec_size);
   });
 
 #undef LAUNCH_KERNEL

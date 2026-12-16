@@ -1,7 +1,7 @@
 from typing import List, Optional, Tuple
 
 import torch
-from sgl_kernel.utils import _get_cache_buf, get_xpu_stream
+from sgl_kernel.utils import _get_cache_buf, get_xpu_stream, is_xe2_arch
 
 
 def awq_dequantize(
@@ -40,6 +40,87 @@ def fp8_scaled_mm(mat_a, mat_b, scales_a, scales_b, out_dtype, bias=None):
         out_dtype,
         bias,
     )
+
+
+_FP8_BLOCK = 128
+
+
+def fp8_linear_supported(
+    n: Optional[int] = None, k: Optional[int] = None, block_scale: bool = False
+) -> bool:
+    """Whether ``fp8_linear`` runs on the current device and, given a weight
+    shape, takes that layer.
+
+    ``fp8_linear`` runs on BMG (Xe2) only; other devices keep their existing FP8
+    path.
+
+    Args:
+        n, k: optional [N, K] weight shape (per rank, after tensor-parallel
+            sharding). Without them, only the device is checked.
+        block_scale: True for 128x128 block scales, False for per-tensor or
+            per-channel scales.
+    """
+    if not is_xe2_arch():
+        return False
+    if n is None or k is None:
+        return True
+    # fp8_w8a16_mm_xe20 steps K by 64; block scales also need whole K blocks.
+    return n % 64 == 0 and k % (_FP8_BLOCK if block_scale else 64) == 0
+
+
+def _aligned64(t: torch.Tensor) -> bool:
+    return t.data_ptr() % 64 == 0
+
+
+def fp8_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Weight-only FP8 (W8A16) dense linear on BMG (Xe2):
+    ``out = input @ dequant(weight).T + bias``.
+
+    Runs the Xe2 dense W8A16 GEMM: weights are dequantized in registers, so
+    activations stay in bfloat16. Check the device and shape with
+    ``fp8_linear_supported`` first.
+
+    Args:
+        input: [M, K] bfloat16 activations.
+        weight: [N, K] float8_e4m3fn weights, contiguous and 64-byte aligned.
+        weight_scale: float32 weight scales: one per-tensor value (any shape with
+            a single element), 1D [N] per-channel scales, or 2D
+            [ceil(N / 128), K / 128] 128x128 block scales.
+        bias: optional [N].
+        out: optional [M, N] bfloat16 output buffer.
+    """
+    assert is_xe2_arch(), "fp8_linear runs the BMG (Xe2) dense W8A16 GEMM"
+    assert input.dtype == torch.bfloat16, "fp8_linear takes bfloat16 activations"
+    m = input.shape[0]
+    n = weight.shape[0]
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=input.device)
+    if m == 0:
+        return out
+    # The kernel reads and writes with block-2D accesses, which need 64-byte
+    # aligned base addresses; views at an offset take a copy.
+    input = input.contiguous()
+    if not _aligned64(input):
+        input = input.clone()
+    if weight_scale.numel() == 1:
+        weight_scale = weight_scale.reshape(1)
+    if bias is not None:
+        bias = bias.to(torch.float32).contiguous()
+    dst = (
+        out
+        if out.is_contiguous() and _aligned64(out)
+        else torch.empty_like(out, memory_format=torch.contiguous_format)
+    )
+    torch.ops.sgl_kernel.fp8_w8a16_mm_xe20(dst, input, weight, weight_scale, bias)
+    if dst is not out:
+        out.copy_(dst)
+    return out
 
 
 def _bmm_fp8_internal(
@@ -141,6 +222,8 @@ def sgl_per_token_group_quant_fp4(
     x: torch.Tensor,
     group_size: int = 32,
     eps: float = 1e-10,
+    x_secondary: Optional[torch.Tensor] = None,
+    column_major_scales: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Quantize input tensor to MXFP4 (E2M1) format with per-token group scaling.
@@ -153,8 +236,14 @@ def sgl_per_token_group_quant_fp4(
     Args:
         x: Input tensor with shape (..., K) where K is divisible by group_size.
            Must be contiguous and dtype float16, bfloat16, or float32.
+           When x_secondary is provided, this is interpreted as the gate projection.
         group_size: Number of elements per quantization group. Must be 32 for MXFP4.
         eps: Small epsilon to avoid division by zero. Default is 1e-10.
+        x_secondary: Optional secondary input tensor for SiLU+Mul fusion.
+                     When provided, computes quantize(SiLU(x) * x_secondary).
+                     Must have same shape, dtype, and device as x.
+        column_major_scales: If True, store scales in column-major interleaved layout
+                             for better cache locality in MoE workloads. Default is False.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]:
@@ -162,6 +251,7 @@ def sgl_per_token_group_quant_fp4(
                         Two E2M1 values are packed into each byte.
             - output_s: Scale tensor with shape (..., K // group_size) and dtype uint8.
                         Scales are stored in UE8M0 format (exponent + 127 bias).
+                        If column_major_scales=True, scales are interleaved in memory.
     """
     assert (
         x.shape[-1] % group_size == 0
@@ -169,12 +259,29 @@ def sgl_per_token_group_quant_fp4(
     assert x.is_contiguous(), "`x` is not contiguous"
     assert group_size == 32, f"group_size must be 32 for MXFP4, got {group_size}"
 
+    # Validate x_secondary if provided
+    if x_secondary is not None:
+        assert (
+            x_secondary.shape == x.shape
+        ), f"x_secondary shape {x_secondary.shape} must match x shape {x.shape}"
+        assert (
+            x_secondary.dtype == x.dtype
+        ), f"x_secondary dtype {x_secondary.dtype} must match x dtype {x.dtype}"
+        assert (
+            x_secondary.device == x.device
+        ), f"x_secondary device {x_secondary.device} must match x device {x.device}"
+        assert x_secondary.is_contiguous(), "`x_secondary` is not contiguous"
+
     # Ensure input is 2D for the kernel
     original_shape = x.shape
     if x.dim() == 1:
         x = x.unsqueeze(0)
+        if x_secondary is not None:
+            x_secondary = x_secondary.unsqueeze(0)
     elif x.dim() > 2:
         x = x.view(-1, x.shape[-1])
+        if x_secondary is not None:
+            x_secondary = x_secondary.view(-1, x_secondary.shape[-1])
 
     m, k = x.shape
     num_groups_per_row = k // group_size
@@ -182,13 +289,22 @@ def sgl_per_token_group_quant_fp4(
     # Output is packed FP4 (2 values per byte)
     output_q = torch.empty((m, k // 2), device=x.device, dtype=torch.uint8)
 
-    # Scales in row-major layout: (m, num_groups_per_row)
-    # Each row has the scales for that token's groups
-    output_s = torch.empty((m, num_groups_per_row), device=x.device, dtype=torch.uint8)
+    # Scales: create with transposed strides if column-major requested
+    if column_major_scales:
+        # Create as (groups, tokens) then permute to (tokens, groups)
+        # This gives stride(0) < stride(1), triggering column-major in kernel
+        output_s = torch.empty(
+            (num_groups_per_row, m), device=x.device, dtype=torch.uint8
+        ).permute(1, 0)
+    else:
+        # Row-major layout: (m, num_groups_per_row)
+        output_s = torch.empty(
+            (m, num_groups_per_row), device=x.device, dtype=torch.uint8
+        )
 
     if x.shape[0] > 0:
         torch.ops.sgl_kernel.sgl_per_token_group_quant_fp4.default(
-            x, output_q, output_s, group_size, eps
+            x, output_q, output_s, group_size, eps, x_secondary
         )
 
     # Reshape output to match input shape
@@ -211,9 +327,24 @@ def cutlass_scaled_fp4_mm(
     b: torch.Tensor,
     block_scale_a: torch.Tensor,
     block_scale_b: torch.Tensor,
-    alpha: torch.Tensor,
-    out_dtype: torch.dtype,
+    alpha: Optional[torch.Tensor] = None,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
+    """MXFP4 scaled GEMM: alpha * (a @ b.T), block size 32 with UE8M0 scales.
+
+    NVFP4 (block 16, E4M3 scales) has no Intel Xe equivalent, so this op carries
+    the MX flavour of the format. `sgl_per_token_group_quant_fp4` produces both
+    operands in exactly the layout expected here.
+
+    Args:
+        a: (m, k // 2) uint8, two E2M1 values per byte (low nibble first).
+        b: (n, k // 2) uint8, same packing.
+        block_scale_a: (m, k // 32) uint8 UE8M0, row-major.
+        block_scale_b: (n, k // 32) uint8 UE8M0, row-major.
+        alpha: optional 1-element fp32 device tensor; read on device, so it
+            never forces a host sync.
+        out_dtype: float32, bfloat16, or float16.
+    """
     assert a.ndim == 2 and b.ndim == 2
     m, n = a.shape[0], b.shape[0]
     out = torch.empty((m, n), dtype=out_dtype, device=a.device)
@@ -320,6 +451,18 @@ def qserve_w4a8_per_group_gemm(
     return out_feats
 
 
+def shuffle_rows(input_tensor, dst2src_map, output_tensor_shape):
+    output_tensor = torch.empty(
+        output_tensor_shape,
+        device=input_tensor.device,
+        dtype=input_tensor.dtype,
+    )
+    torch.ops.sgl_kernel.scatter_tokens_to_experts.default(
+        input_tensor, dst2src_map, output_tensor
+    )
+    return output_tensor
+
+
 def scaled_fp4_experts_quant(
     input_tensor: torch.Tensor,
     input_global_scale: torch.Tensor,
@@ -341,47 +484,49 @@ def scaled_fp4_experts_quant(
         output: The quantized tensor in FP4
         output_scales: The blockscale tensor in FP8-E4M3
     """
+
     assert (
         input_tensor.ndim == 2
     ), f"input.ndim needs to be == 2, but got {input_tensor.ndim}."
     if expert_map is not None:
-        (m, k) = input_tensor.shape
+        m, k = input_tensor.shape
         output_tensor_shape = (m * topk, k)
-        input_tensor = input_tensor[expert_map]
-    m_numtopk, k = input_tensor.shape
-    # Control the maximum number of tokens per expert supported by the
-    # NVFP4 MoE Expert Quantization. This is used to prevent the kernel
-    # from running out of memory. This value can also be increased to support
-    # larger models.
-    import os
+        input_tensor = shuffle_rows(input_tensor, expert_map, output_tensor_shape)
 
-    MAX_TOKENS_PER_EXPERT = os.environ.get("MODELOPT_MAX_TOKENS_PER_EXPERT", 65536)
-    assert m_numtopk <= MAX_TOKENS_PER_EXPERT * topk, (
-        f"m_numtopk must be less than MAX_TOKENS_PER_EXPERT("
-        f"{MAX_TOKENS_PER_EXPERT})"
-        f" for cutlass_moe_fp4, observed m_numtopk = {m_numtopk}. Use"
-        f" MODELOPT_MAX_TOKENS_PER_EXPERT to set this value."
-    )
-    scales_k = k // 16
-    padded_k = (scales_k + (4 - 1)) // 4
+    output, output_scales = sgl_per_token_group_quant_fp4(input_tensor)
 
-    # output is uint8 and packed fp4 values
+    return output, output_scales, input_tensor
+
+
+def dsv3_router_gemm(
+    hidden_states: torch.Tensor,
+    router_weights: torch.Tensor,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
     output = torch.empty(
-        m_numtopk, k // 2, device=input_tensor.device, dtype=torch.uint8
+        hidden_states.shape[0],
+        router_weights.shape[0],
+        device=hidden_states.device,
+        dtype=out_dtype,
     )
-    output_scales = torch.empty(
-        MAX_TOKENS_PER_EXPERT * topk,
-        padded_k,
-        dtype=torch.int32,
-        device=input_tensor.device,
-    )
-    torch.ops.sgl_kernel.scaled_fp4_experts_quant.default(
+    torch.ops.sgl_kernel.dsv3_router_gemm.default(
         output,
-        output_scales,
-        input_tensor,
-        input_global_scale,
-        expert_offsets,
-        blockscale_offsets,
+        hidden_states,
+        router_weights,
     )
-    output_scales = output_scales.view(torch.float8_e4m3fn)
-    return output, output_scales
+    return output
+
+
+def dsv3_fused_a_gemm(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    output: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if output is None:
+        output = torch.empty(
+            (mat_a.shape[0], mat_b.shape[1]),
+            device=mat_a.device,
+            dtype=mat_a.dtype,
+        )
+    torch.ops.sgl_kernel.dsv3_fused_a_gemm.default(output, mat_a, mat_b)
+    return output

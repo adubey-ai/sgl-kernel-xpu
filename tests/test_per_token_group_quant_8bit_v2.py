@@ -130,6 +130,12 @@ def create_per_token_group_quant_fp8_output_scale(
                 dtype=torch.float32,
             ).transpose(-1, -2)[: x_shape[-2], :]
         else:
+            # Column-major interleaved pattern:
+            # Create tensor with transposed strides to trigger column-major mode
+            # Shape (num_tokens, num_groups) but stride(tokens) < stride(groups)
+            # This allows the kernel to fill in interleaved order:
+            #   Logical view: [[t0_g0, t1_g0, t0_g1], [t1_g1, t0_g2, t1_g2]]
+            # The kernel detects column-major via: stride(-2) < stride(-1)
             return torch.empty(
                 (x_shape[-1] // group_size,) + x_shape[:-1],
                 device=device,
@@ -320,7 +326,8 @@ def sglang_per_token_group_quant_8bit_layer(
 configs = list(
     itertools.product(
         [1, 4, 16, 64, 127, 128, 512, 1024, 4096, 8192],  # num_tokens
-        [128, 256, 384, 512, 1024, 1536, 1664, 2048, 4096, 7168, 16384],  # hidden_dim
+        # hidden_dim
+        [128, 256, 384, 512, 1024, 1536, 1664, 2048, 4096, 5120, 7168, 8192, 16384],
         [16, 32, 64, 128],  # group_size
         [None],  # num_ranks
         [fp8_type_, torch.int8],  # dtype
@@ -396,6 +403,34 @@ configs = list(
         ],
     )
 )
+
+
+# Stable IDs for parametrized configs: dtype/flags are indexed by their position
+# in a canonical list rather than by their row index in `configs` (which is what
+# pytest does by default when values have no clean repr, giving names like
+# `dst_dtype760`/`flags760`).
+_DST_DTYPE_ORDER = [fp8_type_, torch.int8]
+_FLAG_DICT_ORDER: list[dict] = []
+
+
+def _flag_index(f: dict) -> int:
+    for i, existing in enumerate(_FLAG_DICT_ORDER):
+        if f == existing:
+            return i
+    _FLAG_DICT_ORDER.append(f)
+    return len(_FLAG_DICT_ORDER) - 1
+
+
+def _config_id(config) -> str:
+    num_tokens, hidden_dim, group_size, num_ranks, dst_dtype, flags = config
+    return (
+        f"{num_tokens}-{hidden_dim}-{group_size}-{num_ranks}"
+        f"-dst_dtype{_DST_DTYPE_ORDER.index(dst_dtype)}"
+        f"-flags{_flag_index(flags)}"
+    )
+
+
+_config_ids = [_config_id(c) for c in configs]
 
 
 # Pure PyTorch reference implementations
@@ -745,7 +780,9 @@ def pad_to_match(x, target_last_dim):
 
 
 @pytest.mark.parametrize(
-    "num_tokens, hidden_dim, group_size, num_ranks, dst_dtype, flags", configs
+    "num_tokens, hidden_dim, group_size, num_ranks, dst_dtype, flags",
+    configs,
+    ids=_config_ids,
 )
 def test_per_token_group_quant_with_column_major(
     num_tokens,
@@ -791,12 +828,24 @@ def test_per_token_group_quant_with_column_major(
 
     x_q_ref, x_s_ref = _postprocess(*per_token_group_quant_8bit_ref(**execute_kwargs))
 
-    x_q_sglang, x_s_sglang = _postprocess(
+    x_q_sglang, x_s_sglang_orig = _postprocess(
         *sglang_per_token_group_quant_8bit_layer(**execute_kwargs, enable_v2=True)
     )
 
     # unpack any unaligned bytes to match with Ref
-    x_s_sglang = unpack_match_ref(x_s_sglang, x_s_ref)
+    x_s_sglang = unpack_match_ref(x_s_sglang_orig, x_s_ref)
+
+    # De-interleave column-major scales for comparison with reference
+    # The kernel produces interleaved output: [[t0_g0, t1_g0, t0_g1], [t1_g1, t0_g2, t1_g2]]
+    # But reference produces row-major: [[t0_g0, t0_g1, t0_g2], [t1_g0, t1_g1, t1_g2]]
+    # Transform SGLang output to row-major for comparison
+    if flags.get("column_major_scales", False) and masked_m is None:
+        # Only de-interleave for non-masked layouts
+        num_tokens_val, num_groups_val = x_s_sglang.shape
+        # Flatten the interleaved output
+        flat = x_s_sglang.contiguous().flatten()
+        # Reshape to (num_groups, num_tokens) then transpose to (num_tokens, num_groups)
+        x_s_sglang = flat.reshape(num_groups_val, num_tokens_val).T.contiguous()
 
     try:
         assert_all_close_or_tiny_diff(x_q_ref, x_q_sglang)
@@ -819,6 +868,69 @@ def test_per_token_group_quant_with_column_major(
         print(f"{x_s_sglang=}")
 
         raise
+
+
+@pytest.mark.parametrize(
+    "num_tokens, hidden_dim, group_size",
+    [
+        (128, 1024, 128),
+        (64, 512, 128),
+        (32, 512, 64),
+        (5, 2048, 128),
+        (256, 2048, 128),
+    ],
+)
+def test_plain_row_major_ue8m0_v2(num_tokens, hidden_dim, group_size):
+    """Plain row-major UE8M0 scale output for the v2 kernel.
+
+    scale_ue8m0=True with a plain, contiguous [tokens, hidden/group] uint8
+    scale tensor (row-major, non column-major, no fuse_silu_and_mul, no
+    masked layout). The kernel writes one float8_e8m0fnu byte (exponent + 127)
+    per block, the layout consumed directly by torch._scaled_mm BlockWise1x32,
+    instead of the column-major uint32-packed layout used by the fused path.
+    """
+    device = torch.device("xpu")
+    torch.manual_seed(0)
+    x = torch.randn(num_tokens, hidden_dim, device=device, dtype=torch.bfloat16)
+
+    num_groups = hidden_dim // group_size
+    fp8_max_ = torch.finfo(fp8_dtype).max
+    eps = 1e-10
+
+    # row-major uint8 scale -> stride(-2) > stride(-1): non column-major path
+    x_s = torch.empty((num_tokens, num_groups), device=device, dtype=torch.uint8)
+    x_q = torch.empty((num_tokens, hidden_dim), device=device, dtype=fp8_dtype)
+
+    torch.ops.sgl_kernel.sgl_per_token_group_quant_8bit_v2.default(
+        x,
+        x_q,
+        x_s,
+        group_size,
+        eps,
+        -fp8_max_,
+        fp8_max_,
+        True,  # scale_ue8m0
+        False,  # fuse_silu_and_mul
+        None,  # masked_m
+    )
+
+    assert x_s.shape == (num_tokens, num_groups)
+    assert x_s.dtype == torch.uint8
+
+    # Reference UE8M0 byte: exp = ceil(log2(max(amax / 448, 1e-10))); byte = exp + 127
+    xv = x.cpu().view(num_tokens, num_groups, group_size).float()
+    amax = xv.abs().amax(dim=2).clamp(min=eps)
+    exp_s = torch.ceil(torch.log2((amax / fp8_max_).clamp(min=1e-10)))
+    byte_ref = (exp_s.to(torch.int32) + 127).to(torch.uint8)
+    torch.testing.assert_close(x_s.cpu(), byte_ref, rtol=0, atol=0)
+
+    # Dequant round-trip sanity.
+    scale = torch.pow(2.0, (x_s.cpu().to(torch.int32) - 127).float())
+    x_dq = (
+        x_q.cpu().view(num_tokens, num_groups, group_size).float() * scale.unsqueeze(2)
+    ).view(num_tokens, hidden_dim)
+    cos = F.cosine_similarity(x_dq.flatten(), x.cpu().float().flatten(), dim=0).item()
+    assert cos >= 0.99, f"dequant cosine too low: {cos}"
 
 
 if __name__ == "__main__":
